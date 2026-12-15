@@ -31,7 +31,7 @@ mod dev_extension_registry;
 #[cfg(feature = "shell")]
 mod dev_host_ops;
 mod env_file;
-<mod extension_panels;
+mod extension_panels;
 mod file_association;
 mod file_open;
 mod home;
