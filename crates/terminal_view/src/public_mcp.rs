@@ -5,7 +5,8 @@ use public_mcp::registry::{
     TerminalControlCancellation, TerminalControlFuture, TerminalControlSessionHandle,
     TerminalExecCancellation, TerminalExecFuture, TerminalExecSessionHandle,
     TerminalInputSessionHandle, TerminalReadSessionHandle, TerminalSessionHandle,
-    TerminalSessionSnapshot,
+    TerminalSessionSnapshot, TerminalTmuxFuture, TerminalTmuxSessionHandle, TmuxPaneInfo,
+    TmuxSendKeysRequest, TmuxSendKeysResult,
 };
 use public_mcp::remote_ops::RemoteCommandStatus;
 use public_mcp::terminal_control::{
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use terminal::terminal::{ConnectionState, Terminal, TerminalConnectionKind};
+use terminal::tmux::{TmuxControllerHandle, TmuxSessionState};
 use terminal::{
     TerminalControlAction as CoreTerminalControlAction, TerminalControlHandle,
     TerminalControlReadiness as CoreTerminalControlReadiness,
@@ -53,9 +55,12 @@ pub struct TerminalPublicMcpRegistration {
     exec: Arc<Mutex<Option<TerminalExecHandle>>>,
     control: Arc<Mutex<Option<TerminalControlHandle>>>,
     input: Arc<Mutex<Option<TerminalInputHandle>>>,
+    tmux_state: Arc<Mutex<Option<TmuxSessionState>>>,
+    tmux_controller: Arc<Mutex<Option<TmuxControllerHandle>>>,
     terminal_exec_registered: AtomicBool,
     terminal_control_registered: AtomicBool,
     terminal_input_registered: AtomicBool,
+    terminal_tmux_registered: AtomicBool,
 }
 
 fn live_terminal_session_id(
@@ -66,7 +71,13 @@ fn live_terminal_session_id(
     let kind = kind?;
     match kind {
         TerminalConnectionKind::Local => Some(format!("local-terminal-{nonce}")),
-        TerminalConnectionKind::Ssh => connection_id.map(|id| format!("ssh-terminal-{id}-{nonce}")),
+        // 临时连接（主页快速连接、`jms://` 跳板机接管）没有保存的连接 id，但它同样是
+        // 一个正在使用的 SSH 终端；只有给出唯一会话 id 才能被 AI 工具发现，否则侧边栏
+        // AI 在会话列表里看不到这台机器，只能去读资源池里别的终端。
+        TerminalConnectionKind::Ssh => Some(match connection_id {
+            Some(id) => format!("ssh-terminal-{id}-{nonce}"),
+            None => format!("ssh-terminal-temp-{nonce}"),
+        }),
         TerminalConnectionKind::Serial | TerminalConnectionKind::Telnet => None,
     }
 }
@@ -134,6 +145,33 @@ impl TerminalPublicMcpRegistration {
             terminal.external_control_handle(),
             terminal.external_input_handle(),
         );
+        *self
+            .tmux_state
+            .lock()
+            .expect("public MCP tmux state lock poisoned") = terminal.tmux_session().cloned();
+        *self
+            .tmux_controller
+            .lock()
+            .expect("public MCP tmux controller lock poisoned") =
+            terminal.tmux_controller().cloned();
+        self.ensure_terminal_tmux_registered();
+        self.ensure_remote_ops_registered(terminal);
+    }
+
+    /// manager 就绪后补注册 remote_ops。
+    ///
+    /// 需要运行时凭据的连接在视图构造时 manager 尚为 `None`；
+    /// `SshCredentialChanged`/`Wakeup` 事件驱动的 refresh 是天然补注册窗口。
+    /// registry 的注册是覆盖语义，重复调用幂等。
+    fn ensure_remote_ops_registered(&self, terminal: &Terminal) {
+        if let Some(session_manager) = terminal.ssh_session_manager() {
+            let remote_ops = crate::public_mcp_remote_ops::SshRemoteOpsHandle::with_shared_state(
+                session_manager.clone(),
+                self.state.clone(),
+                self.registry.command_store().clone(),
+            );
+            self.registry.register_remote_ops(remote_ops);
+        }
     }
 
     fn refresh_parts(
@@ -219,6 +257,35 @@ impl TerminalPublicMcpRegistration {
             });
     }
 
+    fn ensure_terminal_tmux_registered(&self) {
+        let has_state = self
+            .tmux_state
+            .lock()
+            .expect("public MCP tmux state lock poisoned")
+            .as_ref()
+            .is_some_and(|state| state.attached);
+        let has_controller = self
+            .tmux_controller
+            .lock()
+            .expect("public MCP tmux controller lock poisoned")
+            .is_some();
+        if !has_state || !has_controller {
+            if self.terminal_tmux_registered.swap(false, Ordering::AcqRel) {
+                self.registry.unregister_terminal_tmux(&self.session_id);
+            }
+            return;
+        }
+        if self.terminal_tmux_registered.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.registry
+            .register_terminal_tmux(ThreadSafeTerminalTmuxHandle {
+                state: self.state.clone(),
+                tmux_state: self.tmux_state.clone(),
+                controller: self.tmux_controller.clone(),
+            });
+    }
+
     pub fn unregister(&self, cx: &App) {
         if let Some(registry) = registry(cx) {
             registry.unregister(&self.session_id);
@@ -227,6 +294,7 @@ impl TerminalPublicMcpRegistration {
             registry.unregister_terminal_read(&self.session_id);
             registry.unregister_terminal_control(&self.session_id);
             registry.unregister_terminal_input(&self.session_id);
+            registry.unregister_terminal_tmux(&self.session_id);
         }
     }
 }
@@ -253,6 +321,8 @@ pub fn register_terminal(terminal: &Terminal, cx: &App) -> Option<TerminalPublic
     let exec = Arc::new(Mutex::new(terminal.external_exec_handle()));
     let control = Arc::new(Mutex::new(terminal.external_control_handle()));
     let input = Arc::new(Mutex::new(terminal.external_input_handle()));
+    let tmux_state = Arc::new(Mutex::new(terminal.tmux_session().cloned()));
+    let tmux_controller = Arc::new(Mutex::new(terminal.tmux_controller().cloned()));
 
     // 注册结构化远程操作桥。remote ops 与 terminal handle 共享同一份 state，一次 refresh 同步两者。
     if let Some(session_manager) = terminal.ssh_session_manager() {
@@ -272,13 +342,17 @@ pub fn register_terminal(terminal: &Terminal, cx: &App) -> Option<TerminalPublic
         exec,
         control,
         input,
+        tmux_state,
+        tmux_controller,
         terminal_exec_registered: AtomicBool::new(false),
         terminal_control_registered: AtomicBool::new(false),
         terminal_input_registered: AtomicBool::new(false),
+        terminal_tmux_registered: AtomicBool::new(false),
     };
     registration.ensure_terminal_exec_registered();
     registration.ensure_terminal_control_registered();
     registration.ensure_terminal_input_registered();
+    registration.ensure_terminal_tmux_registered();
     Some(registration)
 }
 
@@ -316,6 +390,12 @@ struct ThreadSafeTerminalInputHandle {
     input: Arc<Mutex<Option<TerminalInputHandle>>>,
 }
 
+struct ThreadSafeTerminalTmuxHandle {
+    state: Arc<Mutex<TerminalSessionSnapshot>>,
+    tmux_state: Arc<Mutex<Option<TmuxSessionState>>>,
+    controller: Arc<Mutex<Option<TmuxControllerHandle>>>,
+}
+
 impl TerminalInputSessionHandle for ThreadSafeTerminalInputHandle {
     fn snapshot(&self) -> TerminalSessionSnapshot {
         self.state
@@ -340,6 +420,87 @@ impl TerminalInputSessionHandle for ThreadSafeTerminalInputHandle {
             target: request.target,
             sent: true,
             bytes_written,
+        })
+    }
+}
+
+impl TerminalTmuxSessionHandle for ThreadSafeTerminalTmuxHandle {
+    fn snapshot(&self) -> TerminalSessionSnapshot {
+        self.state
+            .lock()
+            .expect("public MCP state lock poisoned")
+            .clone()
+    }
+
+    fn list_panes(&self) -> anyhow::Result<public_mcp::registry::TmuxPaneListResult> {
+        let state = self
+            .tmux_state
+            .lock()
+            .expect("public MCP tmux state lock poisoned")
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("tmux session is not available"))?;
+        anyhow::ensure!(state.attached, "tmux session is detached");
+        let active_pane = state
+            .active_pane()
+            .map(|pane| pane.id.as_str())
+            .unwrap_or_default();
+        let window_name = |window_id: &str| {
+            state
+                .windows
+                .iter()
+                .find(|window| window.id == window_id)
+                .map(|window| window.name.clone())
+                .unwrap_or_default()
+        };
+        let panes = state
+            .panes
+            .iter()
+            .map(|pane| TmuxPaneInfo {
+                pane_id: pane.id.clone(),
+                window_id: pane.window_id.clone(),
+                window_name: window_name(&pane.window_id),
+                active: pane.id == active_pane,
+                cwd: pane.cwd.clone(),
+                command: pane.command.clone(),
+                in_mode: pane.in_mode,
+                width: pane.width,
+                height: pane.height,
+            })
+            .collect();
+        Ok(public_mcp::registry::TmuxPaneListResult {
+            session_id: state.session_id.clone(),
+            session_name: state.session_name.clone(),
+            active_pane: (!active_pane.is_empty()).then(|| active_pane.to_string()),
+            panes,
+        })
+    }
+
+    fn send_keys(
+        &self,
+        request: TmuxSendKeysRequest,
+        cancellation: TerminalControlCancellation,
+    ) -> TerminalTmuxFuture {
+        let controller = self
+            .controller
+            .lock()
+            .expect("public MCP tmux controller lock poisoned")
+            .clone();
+        Box::pin(async move {
+            let controller =
+                controller.ok_or_else(|| anyhow::anyhow!("tmux controller is not ready"))?;
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    return Err(anyhow::anyhow!("tmux send_keys cancelled"));
+                }
+                result = controller.send_keys(&request.pane_id, &request.keys, request.submit) => {
+                    result.map_err(|error| anyhow::anyhow!(error))?;
+                }
+            }
+            Ok(TmuxSendKeysResult {
+                pane_id: request.pane_id,
+                queued: true,
+            })
         })
     }
 }
@@ -654,6 +815,35 @@ mod tests {
         assert_eq!(
             "local-terminal-00000000-0000-0000-0000-000000000000",
             session_id
+        );
+    }
+
+    #[test]
+    fn temporary_ssh_terminal_without_a_saved_connection_id_is_exposed_to_ai_tools() {
+        let session_id =
+            live_terminal_session_id(Some(TerminalConnectionKind::Ssh), None, Uuid::nil())
+                .expect("临时连接的 SSH 终端也应暴露给 AI 工具");
+        let same_shape =
+            live_terminal_session_id(Some(TerminalConnectionKind::Ssh), None, Uuid::nil())
+                .expect("临时连接的 SSH 终端也应暴露给 AI 工具");
+        let another_nonce = live_terminal_session_id(
+            Some(TerminalConnectionKind::Ssh),
+            None,
+            Uuid::from_u128(0xdead_beef),
+        )
+        .expect("临时连接的 SSH 终端也应暴露给 AI 工具");
+
+        assert_eq!(
+            "ssh-terminal-temp-00000000-0000-0000-0000-000000000000",
+            session_id
+        );
+        assert_eq!(session_id, same_shape, "同一 nonce 的会话 id 必须稳定");
+        assert_ne!(session_id, another_nonce, "不同终端不能共用会话 id");
+
+        assert_eq!(
+            "ssh-terminal-42-00000000-0000-0000-0000-000000000000",
+            live_terminal_session_id(Some(TerminalConnectionKind::Ssh), Some(42), Uuid::nil())
+                .expect("保存连接的会话 id 格式保持不变")
         );
     }
 
@@ -1065,9 +1255,12 @@ mod tests {
             exec: Arc::new(Mutex::new(None)),
             control: Arc::new(Mutex::new(None)),
             input: Arc::new(Mutex::new(None)),
+            tmux_state: Arc::new(Mutex::new(None)),
+            tmux_controller: Arc::new(Mutex::new(None)),
             terminal_exec_registered: std::sync::atomic::AtomicBool::new(false),
             terminal_control_registered: std::sync::atomic::AtomicBool::new(false),
             terminal_input_registered: std::sync::atomic::AtomicBool::new(false),
+            terminal_tmux_registered: std::sync::atomic::AtomicBool::new(false),
         };
         let requests = Arc::new(Mutex::new(Vec::new()));
 
@@ -1115,5 +1308,71 @@ mod tests {
             .expect("terminal exec should use the exec handle registered during refresh");
 
         assert_eq!(1, requests.lock().unwrap().len());
+    }
+
+    #[test]
+    fn ordinary_terminal_without_tmux_does_not_register_tmux_tools() {
+        let registry = PublicMcpRegistry::default();
+        let registration = TerminalPublicMcpRegistration {
+            session_id: "terminal-1".to_string(),
+            state: Arc::new(Mutex::new(snapshot(McpConnectionState::Connected))),
+            registry: registry.clone(),
+            exec: Arc::new(Mutex::new(None)),
+            control: Arc::new(Mutex::new(None)),
+            input: Arc::new(Mutex::new(None)),
+            tmux_state: Arc::new(Mutex::new(None)),
+            tmux_controller: Arc::new(Mutex::new(None)),
+            terminal_exec_registered: std::sync::atomic::AtomicBool::new(false),
+            terminal_control_registered: std::sync::atomic::AtomicBool::new(false),
+            terminal_input_registered: std::sync::atomic::AtomicBool::new(false),
+            terminal_tmux_registered: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        registration.ensure_terminal_tmux_registered();
+
+        assert!(registry.terminal_tmux_session_ids().is_empty());
+    }
+
+    #[test]
+    fn tmux_handle_projects_cached_state_to_pane_info() {
+        let state = Arc::new(Mutex::new(snapshot(McpConnectionState::Connected)));
+        let tmux_state = Arc::new(Mutex::new(Some(TmuxSessionState {
+            session_id: "$0".to_string(),
+            session_name: "main".to_string(),
+            attached: true,
+            windows: vec![terminal::tmux::TmuxWindow {
+                id: "@1".to_string(),
+                index: "0".to_string(),
+                name: "editor".to_string(),
+                active: true,
+            }],
+            panes: vec![terminal::tmux::TmuxPane {
+                id: "%2".to_string(),
+                window_id: "@1".to_string(),
+                width: 120,
+                height: 42,
+                window_active: true,
+                active_in_window: true,
+                cwd: Some("/srv/app".to_string()),
+                command: "vim".to_string(),
+                command_running: Some(true),
+                command_status: None,
+                in_mode: false,
+                title: "editor".to_string(),
+                pid: 7,
+            }],
+            ..TmuxSessionState::default()
+        })));
+        let handle = ThreadSafeTerminalTmuxHandle {
+            state,
+            tmux_state,
+            controller: Arc::new(Mutex::new(None)),
+        };
+
+        let panes = handle.list_panes().expect("cached tmux state");
+        assert_eq!(panes.session_name, "main");
+        assert_eq!(panes.active_pane.as_deref(), Some("%2"));
+        assert_eq!(panes.panes[0].window_name, "editor");
+        assert_eq!(panes.panes[0].command, "vim");
     }
 }

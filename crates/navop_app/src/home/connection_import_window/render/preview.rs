@@ -33,8 +33,15 @@ pub(super) fn render_preview_row(
                 .disabled(!is_save_candidate(&row.save_status))
                 .on_click(cx.listener({
                     let record_id = record_id.clone();
-                    move |this, _, _, cx| {
-                        this.model.toggle_row(&record_id);
+                    // Checkbox 的 on_click 只给出新的勾选值，修饰键要从 window 上现取。
+                    move |this, checked: &bool, window, cx| {
+                        let extend = window.modifiers().shift;
+                        if extend {
+                            this.model.toggle_row_with_shift(&record_id, true);
+                        } else {
+                            this.model.toggle_row(&record_id);
+                        }
+                        let _ = checked;
                         cx.notify();
                     }
                 })),
@@ -56,7 +63,9 @@ fn render_row_actions(
         .when(
             !matches!(
                 row.draft.kind(),
-                ImportDraftKind::QuickCommand | ImportDraftKind::Workspace
+                ImportDraftKind::QuickCommand
+                    | ImportDraftKind::Workspace
+                    | ImportDraftKind::Keybinding
             ),
             |this| {
                 this.child(
@@ -146,6 +155,10 @@ fn row_detail_text(draft: &EditableImportDraft) -> String {
         }
         return parts.join(" · ");
     }
+    if matches!(draft.kind(), ImportDraftKind::Keybinding) {
+        parts.push(draft.keybinding_detail_text());
+        return parts.join(" · ");
+    }
     if let Some(endpoint) = endpoint_text(draft) {
         parts.push(endpoint);
     }
@@ -189,6 +202,7 @@ fn kind_text(kind: ImportDraftKind) -> String {
         ImportDraftKind::Telnet => "Telnet".to_string(),
         ImportDraftKind::QuickCommand => t!("Home.ConnectionImport.kind_quick_command").to_string(),
         ImportDraftKind::Workspace => t!("Home.ConnectionImport.kind_workspace").to_string(),
+        ImportDraftKind::Keybinding => t!("Home.ConnectionImport.kind_keybinding").to_string(),
         ImportDraftKind::Unsupported => t!("Home.ConnectionImport.kind_unsupported").to_string(),
     }
 }

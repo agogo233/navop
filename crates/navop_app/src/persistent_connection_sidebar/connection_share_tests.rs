@@ -8,7 +8,9 @@ use super::{connection_full_info_text_for_locale, connection_share_text_for_loca
 fn ssh_connection() -> StoredConnection {
     StoredConnection::new_ssh(
         "Production SSH".to_string(),
-        SshParams { otp: None,
+        SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -41,6 +43,7 @@ fn ssh_connection() -> StoredConnection {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     )
@@ -98,7 +101,9 @@ fn mongodb_template_never_uses_credentialed_connection_string() {
 fn basic_info_omits_nested_credentials_and_embedded_private_keys() {
     let connection = StoredConnection::new_ssh(
         "Nested SSH".to_string(),
-        SshParams { otp: None,
+        SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -134,6 +139,8 @@ fn basic_info_omits_nested_credentials_and_embedded_private_keys() {
                     password: "jump-password".to_string(),
                 },
                 credential_reference: None,
+                mode: Default::default(),
+                bastion: None,
             }),
             proxy: Some(ProxyConfig {
                 proxy_type: ProxyType::Socks5,
@@ -147,6 +154,7 @@ fn basic_info_omits_nested_credentials_and_embedded_private_keys() {
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     );
@@ -166,7 +174,9 @@ fn basic_info_omits_nested_credentials_and_embedded_private_keys() {
 fn full_info_keeps_credentials_but_always_redacts_embedded_private_key_contents() {
     let mut connection = StoredConnection::new_ssh(
         "Sensitive SSH".to_string(),
-        SshParams { otp: None,
+        SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -202,6 +212,8 @@ fn full_info_keeps_credentials_but_always_redacts_embedded_private_key_contents(
                     password: "jump-password".to_string(),
                 },
                 credential_reference: None,
+                mode: Default::default(),
+                bastion: None,
             }),
             proxy: Some(ProxyConfig {
                 proxy_type: ProxyType::Http,
@@ -215,6 +227,7 @@ fn full_info_keeps_credentials_but_always_redacts_embedded_private_key_contents(
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         Some(17),
     );

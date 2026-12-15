@@ -10,9 +10,10 @@ use connection_form::team::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, AsyncApp, ClipboardEntry, Context, Div, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, img, px, relative,
+    App, AppContext, AsyncApp, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity,
+    ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, img, px, relative,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable, Size, WindowExt,
@@ -33,19 +34,22 @@ use one_assets::IconName;
 use one_core::cloud_sync::TeamOption;
 use one_core::connection_notifier::{ConnectionDataEvent, get_notifier};
 use one_core::gpui_tokio::Tokio;
+use one_core::settings::AppSettings;
 use one_core::storage::traits::Repository;
 use one_core::storage::{
-    FtpParams, JumpServerConfig, PreferredOpenMode, ProxyConfig, ProxyType as StorageProxyType,
-    RemoteFileParams, RemoteFileProtocol as StoredRemoteFileProtocol, SSH_ICON_IDS, SftpAccount,
-    SshAccountExpect, SshAgentForwardKey, SshAuthMethod, SshElevationExpect, SshParams,
-    StoredConnection, StoredTerminalEncoding, StoredTerminalType, Workspace, ssh_os_icon,
+    BastionTarget, BastionUserFormat, FtpParams, JumpMode as StorageJumpMode, JumpServerConfig,
+    PreferredOpenMode, ProxyConfig, ProxyType as StorageProxyType, RemoteFileParams,
+    RemoteFileProtocol as StoredRemoteFileProtocol, SSH_ICON_IDS, SftpAccount, SshAccountExpect,
+    SshAgentForwardKey, SshAuthMethod, SshElevationExpect, SshParams, StoredConnection,
+    StoredTerminalEncoding, StoredTerminalType, Workspace, ssh_os_icon,
 };
 use otp::OtpSecret;
 use rust_i18n::t;
+use sftp_transfer::{jump_connect_config, proxy_connect_config, ssh_auth};
 use ssh::{
     AgentIdentity, ChannelEvent, HostKeyDetails, HostKeyIdentity, HostKeyRejection,
-    HostKeyVerifier, JumpServerConnectConfig, ProxyConnectConfig, ProxyType, RusshClient, SshAuth,
-    SshChannel, SshClient, SshConnectConfig, SshSessionManager,
+    HostKeyVerifier, RusshClient, SshAuth, SshChannel, SshClient, SshConnectConfig,
+    SshSessionManager,
 };
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -59,8 +63,10 @@ use crate::host_key_dialog::{
 use crate::otp_qr::{OtpQrError, decode_otp_secret};
 use crate::ssh_form_mfa::{
     CapturedMfaRequest, FormMfaPrompt, FormMfaRequest, JumpServerMfaResponder,
-    OtpAutoAnswerResponder, form_mfa_request_from_keyboard_interactive, is_jump_mfa_required_error,
+    OtpAutoAnswerResponder, TestPasswordResponder, form_mfa_request_from_keyboard_interactive,
+    is_jump_mfa_required_error,
 };
+use crate::x11_status::{X11ConnectionState, probe_connection_x11};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SshFormPostSaveAction {
@@ -167,10 +173,12 @@ impl SelectItem for TerminalEncodingSelectItem {
     }
 }
 
-/// 远程文件协议选择（同一连接记录内切换 SFTP / FTP）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 远程文件协议选择（同一连接记录内切换 SFTP / SCP / FTP）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RemoteFileProtocolSelection {
+    #[default]
     Sftp,
+    Scp,
     Ftp,
 }
 
@@ -185,6 +193,7 @@ impl SelectItem for RemoteFileProtocolSelectItem {
     fn title(&self) -> SharedString {
         match self.protocol {
             RemoteFileProtocolSelection::Sftp => t!("SSH.sftp").to_string().into(),
+            RemoteFileProtocolSelection::Scp => t!("SSH.scp").to_string().into(),
             RemoteFileProtocolSelection::Ftp => t!("SSH.ftp").to_string().into(),
         }
     }
@@ -226,6 +235,38 @@ impl SelectItem for AuthMethodSelectItem {
     fn value(&self) -> &Self::Value {
         &self.method
     }
+}
+
+/// 认证方式下拉的全部选项：目标主机与跳板机共用同一套顺序。
+fn auth_method_items() -> Vec<AuthMethodSelectItem> {
+    [
+        AuthMethodSelection::Password,
+        AuthMethodSelection::PrivateKey,
+        AuthMethodSelection::PasswordAndPrivateKey,
+        AuthMethodSelection::PrivateKeyContent,
+        AuthMethodSelection::Agent,
+        AuthMethodSelection::Pageant,
+        AuthMethodSelection::AutoPublicKey,
+        AuthMethodSelection::None,
+    ]
+    .into_iter()
+    .map(|method| AuthMethodSelectItem { method })
+    .collect()
+}
+
+/// 基础信息里的连接方式单选：决定这条连接走哪条链路。
+///
+/// 三者互斥：
+/// - `Direct`：直接连目标主机；
+/// - `Jump`：经跳板机转发（ProxyJump 语义，跳板机设置见「跳板机」页）；
+/// - `BastionDirect`：基础信息里的地址/端口/用户名/认证即堡垒机登录信息，
+///   由堡垒机把会话代理到资产（登录名渲染为 `用户#账号#资产`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ConnectionMode {
+    #[default]
+    Direct,
+    Jump,
+    BastionDirect,
 }
 
 pub struct SshFormWindow {
@@ -273,9 +314,17 @@ pub struct SshFormWindow {
     workspace_select: Entity<SelectState<Vec<WorkspaceSelectItem>>>,
     team_select: Entity<SelectState<Vec<TeamSelectItem>>>,
 
-    // 跳板机设置
-    enable_jump_server: bool,
+    // 连接方式：直连 / 跳板机 / 堡垒机直连（基础信息里单选决定）
+    connection_mode: ConnectionMode,
     jump_auth_method: AuthMethodSelection,
+    /// 跳板机认证方式下拉框；与目标主机认证方式共用同一套选项，避免一整排单选把表单撑宽。
+    jump_auth_method_select: Entity<SelectState<Vec<AuthMethodSelectItem>>>,
+    /// 堡垒机直连模式下的目标资产 ID（如 JumpServer 的资产 UUID）。
+    bastion_asset_input: Entity<InputState>,
+    /// 堡垒机直连模式下的资产登录账号（如 root）。
+    bastion_account_input: Entity<InputState>,
+    /// 堡垒机直连的登录名格式预设（JumpServer / H3C SecPath）。
+    bastion_user_format: BastionUserFormat,
     jump_host_input: Entity<InputState>,
     jump_port_input: Entity<InputState>,
     jump_username_input: Entity<InputState>,
@@ -314,6 +363,7 @@ pub struct SshFormWindow {
     proxy_username_input: Entity<InputState>,
     proxy_password_input: Entity<InputState>,
     proxy_credential_picker: Entity<CredentialReferencePicker>,
+    proxy_command_input: Entity<InputState>,
 
     // 高级设置
     connect_timeout_input: Entity<InputState>,
@@ -321,6 +371,8 @@ pub struct SshFormWindow {
     keepalive_max_input: Entity<InputState>,
     allow_legacy_algorithms: bool,
     disable_shell_integration: bool,
+    /// 每个标签使用独立 SSH 连接；堡垒机资产列表不会被上一个标签复用。
+    isolate_session: bool,
 
     // 初始化
     init_script_input: Entity<TextareaState>,
@@ -356,6 +408,9 @@ pub struct SshFormWindow {
     is_testing: bool,
     is_uninstalling_shell_integration: bool,
     test_result: Option<Result<Option<String>, String>>,
+    /// 本次测试连接实际协商出的 X11 状态，不依赖日志文本。
+    x11_test_status: Option<X11ConnectionState>,
+    x11_retest_message: Option<String>,
     shell_integration_uninstall_result: Option<Result<(), String>>,
     on_saved: Option<SshFormSavedCallback>,
     save_action: SaveAction,
@@ -641,8 +696,11 @@ fn preferred_open_mode_from_form(open_dual_pane_by_default: bool) -> Option<Pref
 fn load_jump_server_into_form(
     jump: &JumpServerConfig,
     jump_auth_method: &mut AuthMethodSelection,
+    connection_mode: &mut ConnectionMode,
+    bastion_asset_input: &Entity<InputState>,
+    bastion_account_input: &Entity<InputState>,
+    bastion_user_format: &mut BastionUserFormat,
     jump_credential_reference: &mut Option<one_core::storage::CredentialReference>,
-    enabled: &mut bool,
     jump_host_input: &Entity<InputState>,
     jump_port_input: &Entity<InputState>,
     jump_username_input: &Entity<InputState>,
@@ -654,7 +712,15 @@ fn load_jump_server_into_form(
     cx: &mut App,
 ) {
     *jump_credential_reference = jump.credential_reference.clone();
-    *enabled = true;
+    *connection_mode = match jump.mode {
+        StorageJumpMode::BastionDirect => ConnectionMode::BastionDirect,
+        StorageJumpMode::ProxyJump => ConnectionMode::Jump,
+    };
+    if let Some(ref bastion) = jump.bastion {
+        bastion_asset_input.update(cx, |s, cx| s.set_value(&bastion.asset, window, cx));
+        bastion_account_input.update(cx, |s, cx| s.set_value(&bastion.account, window, cx));
+        *bastion_user_format = bastion.user_format;
+    }
     jump_host_input.update(cx, |s, cx| s.set_value(&jump.host, window, cx));
     jump_port_input.update(cx, |s, cx| s.set_value(&jump.port.to_string(), window, cx));
     jump_username_input.update(cx, |s, cx| s.set_value(&jump.username, window, cx));
@@ -800,38 +866,58 @@ fn combined_auth_fields(auth: &SshAuthMethod) -> (String, String, String, String
 }
 
 /// 存储层认证方式 → 运行时认证方式（组合认证递归展开）。
-fn runtime_ssh_auth(auth: &SshAuthMethod) -> SshAuth {
-    match auth {
-        SshAuthMethod::Password { password } => SshAuth::Password(password.clone()),
-        SshAuthMethod::PrivateKey {
-            key_path,
-            passphrase,
-        } => SshAuth::PrivateKey {
-            key_path: key_path.clone(),
-            passphrase: passphrase.clone(),
-            certificate_path: None,
-        },
-        SshAuthMethod::PrivateKeyContent {
-            private_key,
-            passphrase,
-        } => SshAuth::PrivateKeyContent {
-            private_key: private_key.clone(),
-            passphrase: passphrase.clone(),
-            certificate_path: None,
-        },
-        SshAuthMethod::Agent => SshAuth::Agent,
-        SshAuthMethod::Pageant => SshAuth::Pageant,
-        SshAuthMethod::AutoPublicKey => SshAuth::AutoPublicKey,
-        SshAuthMethod::None => SshAuth::None,
-        SshAuthMethod::Chain(steps) => SshAuth::Chain(steps.iter().map(runtime_ssh_auth).collect()),
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProxyTypeSelection {
     #[default]
     Socks5,
     Http,
+}
+
+/// 私钥路径输入框的位置：主连接与跳板机各有一个，都需要能选文件。
+#[derive(Clone, Copy)]
+enum KeyPathTarget {
+    Primary,
+    Jump,
+}
+
+impl KeyPathTarget {
+    fn button_id(self) -> &'static str {
+        match self {
+            Self::Primary => "browse-key-path",
+            Self::Jump => "browse-jump-key-path",
+        }
+    }
+
+    fn copy_button_id(self) -> &'static str {
+        match self {
+            Self::Primary => "copy-public-key",
+            Self::Jump => "copy-jump-public-key",
+        }
+    }
+
+    /// 拖放目标 id：同一行既是输入框容器也是私钥文件落点。
+    fn drop_id(self) -> &'static str {
+        match self {
+            Self::Primary => "key-path-drop",
+            Self::Jump => "jump-key-path-drop",
+        }
+    }
+
+    fn input(self, form: &SshFormWindow) -> &Entity<InputState> {
+        match self {
+            Self::Primary => &form.key_path_input,
+            Self::Jump => &form.jump_key_path_input,
+        }
+    }
+
+    /// 与私钥配套的口令输入框：`.ppk` 的公钥不需要口令，但 OpenSSH 私钥需要。
+    fn passphrase_input(self, form: &SshFormWindow) -> &Entity<InputState> {
+        match self {
+            Self::Primary => &form.passphrase_input,
+            Self::Jump => &form.jump_passphrase_input,
+        }
+    }
 }
 
 impl SshFormWindow {
@@ -897,6 +983,11 @@ impl SshFormWindow {
             state.set_value("22", window, cx);
             state
         });
+        let bastion_asset_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!("SSH.bastion_asset_placeholder")));
+        let bastion_account_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("SSH.bastion_account_placeholder"))
+        });
         let jump_username_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("SSH.username_placeholder")));
         let jump_password_input = cx.new(|cx| {
@@ -941,6 +1032,8 @@ impl SshFormWindow {
                 .placeholder(t!("SSH.proxy_password"))
                 .masked(true)
         });
+        let proxy_command_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!("SSH.proxy_command_placeholder")));
 
         // 高级设置
         let connect_timeout_input = cx.new(|cx| {
@@ -993,10 +1086,12 @@ impl SshFormWindow {
             .copied()
             .map(|encoding| TerminalEncodingSelectItem { encoding })
             .collect::<Vec<_>>();
+        // 新连接默认用设置里的终端编码（issue #345），编辑已有连接时下面会回填真实值。
+        let default_terminal_encoding = AppSettings::global(cx).terminal_default_encoding;
         let terminal_encoding_select = cx.new(|cx| {
             let mut state = SelectState::new(terminal_encoding_items, None, window, cx);
             state = state.searchable(true);
-            state.set_selected_value(&StoredTerminalEncoding::Utf8, window, cx);
+            state.set_selected_value(&default_terminal_encoding, window, cx);
             state
         });
         let terminal_type_items = StoredTerminalType::all()
@@ -1012,6 +1107,7 @@ impl SshFormWindow {
 
         let remote_file_protocol_items = [
             RemoteFileProtocolSelection::Sftp,
+            RemoteFileProtocolSelection::Scp,
             RemoteFileProtocolSelection::Ftp,
         ]
         .iter()
@@ -1048,13 +1144,14 @@ impl SshFormWindow {
         let mut otp_secret: Option<OtpSecret> = None;
         let mut sudo_password_auto_fill: Option<bool> = None;
         let mut jump_auth_method = AuthMethodSelection::Password;
+        let mut connection_mode = ConnectionMode::Direct;
+        let mut bastion_user_format = BastionUserFormat::default();
         // 新建连接向导指定了目标分组时预选该分组（编辑 / 复制连接走下面的回填逻辑）。
         let mut workspace_id: Option<i64> = if is_editing || config.initial_connection.is_some() {
             None
         } else {
             config.initial_workspace_id
         };
-        let mut enable_jump_server = false;
         let mut enable_proxy = false;
         let mut proxy_type = ProxyTypeSelection::default();
         let mut sync_enabled = true; // 默认启用云同步
@@ -1063,6 +1160,7 @@ impl SshFormWindow {
         let mut forward_agent = false;
         let mut allow_legacy_algorithms = false;
         let mut disable_shell_integration = false;
+        let mut isolate_session = false;
         let mut sftp_account_use_custom = false;
         let mut open_dual_pane_by_default = false;
         let mut detected_os_id: Option<String> = None;
@@ -1190,6 +1288,7 @@ impl SshFormWindow {
                 forward_agent = params.forward_agent.unwrap_or(false);
                 allow_legacy_algorithms = params.allow_legacy_algorithms.unwrap_or(false);
                 disable_shell_integration = params.disable_shell_integration.unwrap_or(false);
+                isolate_session = params.isolate_session_enabled();
                 terminal_encoding_select.update(cx, |select, cx| {
                     select.set_selected_value(&params.terminal_encoding, window, cx);
                 });
@@ -1202,8 +1301,11 @@ impl SshFormWindow {
                     load_jump_server_into_form(
                         jump,
                         &mut jump_auth_method,
+                        &mut connection_mode,
+                        &bastion_asset_input,
+                        &bastion_account_input,
+                        &mut bastion_user_format,
                         &mut jump_credential_reference,
-                        &mut enable_jump_server,
                         &jump_host_input,
                         &jump_port_input,
                         &jump_username_input,
@@ -1216,12 +1318,16 @@ impl SshFormWindow {
                     );
                 }
                 if let Some(ref jump) = params.disabled_jump_server {
-                    let mut enabled = false;
+                    // 停用保留的配置只回填输入框，不改变连接方式（保持直连）。
+                    let mut ignored_mode = ConnectionMode::Direct;
                     load_jump_server_into_form(
                         jump,
                         &mut jump_auth_method,
+                        &mut ignored_mode,
+                        &bastion_asset_input,
+                        &bastion_account_input,
+                        &mut bastion_user_format,
                         &mut jump_credential_reference,
-                        &mut enabled,
                         &jump_host_input,
                         &jump_port_input,
                         &jump_username_input,
@@ -1256,6 +1362,16 @@ impl SshFormWindow {
                             ftp_use_tls = ftp.use_tls;
                             ftp_credential_reference = ftp.credential_reference.clone();
                         }
+                    } else if remote_file.protocol
+                        == one_core::storage::models::RemoteFileProtocol::Scp
+                    {
+                        remote_file_protocol_select.update(cx, |select, cx| {
+                            select.set_selected_value(
+                                &RemoteFileProtocolSelection::Scp,
+                                window,
+                                cx,
+                            );
+                        });
                     }
                 }
 
@@ -1286,6 +1402,11 @@ impl SshFormWindow {
                         proxy_password_input.update(cx, |s, cx| s.set_value(password, window, cx));
                     }
                 }
+
+                // 加载 ProxyCommand（issue #540）
+                if let Some(ref command) = params.proxy_command {
+                    proxy_command_input.update(cx, |s, cx| s.set_value(command, window, cx));
+                }
             }
             workspace_id = conn.workspace_id;
 
@@ -1310,23 +1431,15 @@ impl SshFormWindow {
 
         // 认证方式用下拉框呈现：一整排单选按钮在窄窗口 / 多语言长标签下会换行撑宽表单，
         // 而它本质上只是一个单选项。默认停在「密码」，与 `SshAuthOption::default()` 一致。
-        let auth_method_items = [
-            AuthMethodSelection::Password,
-            AuthMethodSelection::PrivateKey,
-            AuthMethodSelection::PasswordAndPrivateKey,
-            AuthMethodSelection::PrivateKeyContent,
-            AuthMethodSelection::Agent,
-            AuthMethodSelection::Pageant,
-            AuthMethodSelection::AutoPublicKey,
-            AuthMethodSelection::None,
-        ]
-        .iter()
-        .copied()
-        .map(|method| AuthMethodSelectItem { method })
-        .collect::<Vec<_>>();
         let auth_method_select = cx.new(|cx| {
-            let mut state = SelectState::new(auth_method_items, None, window, cx);
+            let mut state = SelectState::new(auth_method_items(), None, window, cx);
             state.set_selected_value(&auth_method, window, cx);
+            state
+        });
+        // 跳板机认证方式与目标主机同构，也用下拉框，省掉一整排单选按钮。
+        let jump_auth_method_select = cx.new(|cx| {
+            let mut state = SelectState::new(auth_method_items(), None, window, cx);
+            state.set_selected_value(&jump_auth_method, window, cx);
             state
         });
 
@@ -1395,6 +1508,15 @@ impl SshFormWindow {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &jump_auth_method_select,
+                window,
+                |this, _, event: &SelectEvent<Vec<AuthMethodSelectItem>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(method)) = event {
+                        this.set_jump_auth_method(*method, window, cx);
+                    }
+                },
+            ),
         ];
         // 验证码按时间窗口滚动，配置了密钥时每秒刷新一次，让预览里的验证码与剩余秒数保持准确。
         cx.spawn(async move |this, cx| {
@@ -1433,6 +1555,7 @@ impl SshFormWindow {
             credential_picker,
             auth_method_select,
             auth_method,
+            jump_auth_method_select,
             save_username,
             save_password,
             keyboard_interactive,
@@ -1445,8 +1568,11 @@ impl SshFormWindow {
             terminal_type_select,
             workspace_select,
             team_select,
-            enable_jump_server,
+            connection_mode,
             jump_auth_method,
+            bastion_asset_input,
+            bastion_account_input,
+            bastion_user_format,
             jump_host_input,
             jump_port_input,
             jump_username_input,
@@ -1477,11 +1603,13 @@ impl SshFormWindow {
             proxy_username_input,
             proxy_password_input,
             proxy_credential_picker,
+            proxy_command_input,
             connect_timeout_input,
             keepalive_interval_input,
             keepalive_max_input,
             allow_legacy_algorithms,
             disable_shell_integration,
+            isolate_session,
             init_script_input,
             default_directory_input,
             sftp_default_directory_input,
@@ -1497,6 +1625,8 @@ impl SshFormWindow {
             is_testing: false,
             is_uninstalling_shell_integration: false,
             test_result: None,
+            x11_test_status: None,
+            x11_retest_message: None,
             shell_integration_uninstall_result: None,
             on_saved,
             save_action: SaveAction::Close,
@@ -1536,6 +1666,27 @@ impl SshFormWindow {
         cx.notify();
     }
 
+    /// 切换连接方式：离开「跳板机」时清掉该页的 MFA 状态，避免带着上一次的交互残留。
+    fn set_connection_mode(&mut self, mode: ConnectionMode, cx: &mut Context<Self>) {
+        if self.connection_mode == mode {
+            return;
+        }
+        self.connection_mode = mode;
+        if mode != ConnectionMode::Jump {
+            self.clear_jump_mfa_fields();
+        }
+        cx.notify();
+    }
+
+    /// 切换堡垒机直连的登录名格式：只改变用户名渲染规则，保留已填的资产/账号。
+    fn set_bastion_user_format(&mut self, format: BastionUserFormat, cx: &mut Context<Self>) {
+        if self.bastion_user_format == format {
+            return;
+        }
+        self.bastion_user_format = format;
+        cx.notify();
+    }
+
     fn set_jump_auth_method(
         &mut self,
         auth_method: AuthMethodSelection,
@@ -1543,6 +1694,9 @@ impl SshFormWindow {
         cx: &mut Context<Self>,
     ) {
         self.jump_auth_method = auth_method;
+        self.jump_auth_method_select.update(cx, |select, cx| {
+            select.set_selected_value(&auth_method, window, cx);
+        });
         self.jump_credential_picker.update(cx, |picker, cx| {
             picker.set_capabilities(credential_capabilities_for_auth(auth_method), window, cx);
         });
@@ -1556,9 +1710,12 @@ impl SshFormWindow {
         let jump_host = self.jump_host_input.read(cx).text().to_string();
         let jump_username = self.jump_username_input.read(cx).text().to_string();
         let jump_picker = self.jump_credential_picker.read(cx);
-        // 选了钥匙串后用户名与认证方式都被隐藏，登录信息在连接时由钥匙串解析。
-        let jump_keychain_selected = jump_picker.selected_reference().is_some();
-        if jump_host.is_empty() || (jump_username.is_empty() && !jump_keychain_selected) {
+        // 钥匙串条目自带用户名时以记录为准；没有用户名时用这里保存的值（表单会把
+        // 这一栏放出来）。两边都空说明配置还不完整。
+        let jump_username_from_keychain = jump_picker.field_referenced(CredentialField::Username);
+        // 钥匙串没有用户名时这一栏必须填，两边都空就算配置不完整。
+        let jump_needs_username = !jump_username_from_keychain && jump_username.trim().is_empty();
+        if jump_host.is_empty() || jump_needs_username {
             return None;
         }
         let jump_port: u16 = self
@@ -1588,6 +1745,57 @@ impl SshFormWindow {
                 jump_private_key,
                 jump_passphrase,
             ),
+            mode: StorageJumpMode::ProxyJump,
+            bastion: None,
+        })
+    }
+
+    /// 堡垒机直连的资产账号；两栏任一为空都返回 `None`（保存时会被校验拦住）。
+    fn collect_bastion_target(&self, cx: &App) -> Option<BastionTarget> {
+        let asset = self
+            .bastion_asset_input
+            .read(cx)
+            .text()
+            .to_string()
+            .trim()
+            .to_string();
+        let account = self
+            .bastion_account_input
+            .read(cx)
+            .text()
+            .to_string()
+            .trim()
+            .to_string();
+        if asset.is_empty() || account.is_empty() {
+            return None;
+        }
+        Some(BastionTarget {
+            asset,
+            account,
+            user_format: self.bastion_user_format,
+        })
+    }
+
+    /// 堡垒机直连模式下的「跳板机配置」：地址/端口/用户名/认证直接取基础信息，
+    /// 只额外挂上资产与账号。登录名按所选的堡垒机格式渲染
+    /// （JumpServer `用户#账号#资产` / H3C `用户/资产地址/资产账号`）。
+    fn build_bastion_direct_jump_config(
+        &self,
+        cx: &App,
+        host: String,
+        port: u16,
+        username: String,
+        credential_reference: Option<one_core::storage::CredentialReference>,
+        auth_method: SshAuthMethod,
+    ) -> Option<JumpServerConfig> {
+        Some(JumpServerConfig {
+            host,
+            port,
+            username,
+            credential_reference,
+            auth_method,
+            mode: StorageJumpMode::BastionDirect,
+            bastion: self.collect_bastion_target(cx),
         })
     }
 
@@ -1603,11 +1811,21 @@ impl SshFormWindow {
         let username = self.username_input.read(cx).text().to_string();
         let credential_picker = self.credential_picker.read(cx);
         let credential_reference = credential_picker.selected_reference();
-        // 选了钥匙串后用户名、认证方式、「连接时输入」选项都被隐藏，不再参与校验与保存；
-        // 用户名为空之类的问题在连接时由钥匙串解析给出明确提示。
+        // 认证方式与「连接时输入」由钥匙串记录决定；用户名在记录里没有时回退到
+        // 这里保存的值（表单在这种情况下会把用户名一栏放出来）。
         let keychain_selected = credential_reference.is_some();
+        let username_from_keychain = credential_picker.field_referenced(CredentialField::Username);
+        let needs_username = !username_from_keychain
+            && username.trim().is_empty()
+            && (keychain_selected || self.save_username);
 
-        if host.is_empty() || (username.is_empty() && self.save_username && !keychain_selected) {
+        if host.is_empty() || needs_username {
+            return None;
+        }
+        // 堡垒机直连没有资产或账号就渲染不出「用户#账号#资产」登录名，拦住半成品配置。
+        if self.connection_mode == ConnectionMode::BastionDirect
+            && self.collect_bastion_target(cx).is_none()
+        {
             return None;
         }
 
@@ -1694,12 +1912,24 @@ impl SshFormWindow {
                 .to_string();
             if s.is_empty() { None } else { Some(s) }
         };
-        // 跳板机配置：启用时读取表单并生效；停用时保留已填信息以便下次恢复
-        let jump_config = self.collect_jump_server_config(cx);
-        let (jump_server, disabled_jump_server) = if self.enable_jump_server {
-            (jump_config, None)
-        } else {
-            (None, jump_config)
+        // 连接方式决定 jump_server 的来源：
+        // - 跳板机：读「跳板机」页的表单；
+        // - 堡垒机直连：基础信息即堡垒机登录信息，资产/账号来自专用两栏；
+        // - 直连：不生效，但把「跳板机」页已填内容留在 disabled_jump_server 里以便下次恢复。
+        let (jump_server, disabled_jump_server) = match self.connection_mode {
+            ConnectionMode::Jump => (self.collect_jump_server_config(cx), None),
+            ConnectionMode::Direct => (None, self.collect_jump_server_config(cx)),
+            ConnectionMode::BastionDirect => (
+                self.build_bastion_direct_jump_config(
+                    cx,
+                    host.clone(),
+                    port,
+                    username.clone(),
+                    credential_reference.clone(),
+                    auth_method.clone(),
+                ),
+                None,
+            ),
         };
 
         // 代理配置
@@ -1769,6 +1999,11 @@ impl SshFormWindow {
                 .unwrap_or(RemoteFileProtocolSelection::Sftp);
             match protocol {
                 RemoteFileProtocolSelection::Sftp => None,
+                // SCP 复用 SSH 连接的认证信息，不需要额外的连接参数。
+                RemoteFileProtocolSelection::Scp => Some(RemoteFileParams {
+                    protocol: StoredRemoteFileProtocol::Scp,
+                    ftp: None,
+                }),
                 RemoteFileProtocolSelection::Ftp => {
                     let ftp_host = self
                         .ftp_host_input
@@ -1873,6 +2108,7 @@ impl SshFormWindow {
             } else {
                 None
             },
+            isolate_session: self.isolate_session.then_some(true),
             x11_forwarding: if self.x11_forwarding {
                 Some(true)
             } else {
@@ -1890,6 +2126,11 @@ impl SshFormWindow {
             jump_server,
             disabled_jump_server,
             proxy,
+            proxy_command: {
+                let command = self.proxy_command_input.read(cx).text().to_string();
+                let command = command.trim().to_string();
+                (!command.is_empty()).then_some(command)
+            },
             os_id: self.detected_os_id.clone(),
             icon: self.manual_icon.clone(),
             icon_file_path: self.custom_icon_file_path.clone(),
@@ -1911,33 +2152,12 @@ impl SshFormWindow {
     }
 
     fn build_ssh_connect_config(&self, params: &SshParams) -> SshConnectConfig {
-        let auth = runtime_ssh_auth(&params.auth_method);
+        let auth = ssh_auth(params.auth_method.clone());
 
-        // 构建跳板机配置
-        let jump_server = params.jump_server.as_ref().map(|jump| {
-            let jump_auth = runtime_ssh_auth(&jump.auth_method);
-            JumpServerConnectConfig {
-                host: jump.host.clone(),
-                port: jump.port,
-                username: jump.username.clone(),
-                auth: jump_auth,
-            }
-        });
-
+        // 构建跳板机配置（统一映射入口，与终端/端口转发/SFTP 工具一致）
+        let jump_server = params.jump_server.as_ref().map(jump_connect_config);
         // 构建代理配置
-        let proxy = params.proxy.as_ref().map(|p| {
-            let proxy_type = match p.proxy_type {
-                StorageProxyType::Socks5 => ProxyType::Socks5,
-                StorageProxyType::Http => ProxyType::Http,
-            };
-            ProxyConnectConfig {
-                proxy_type,
-                host: p.host.clone(),
-                port: p.port,
-                username: p.username.clone(),
-                password: p.password.clone(),
-            }
-        });
+        let proxy = params.proxy.as_ref().map(proxy_connect_config);
 
         SshConnectConfig {
             host: params.host.clone(),
@@ -1949,6 +2169,7 @@ impl SshFormWindow {
             keepalive_max: params.keepalive_max,
             jump_server,
             proxy,
+            proxy_command: params.proxy_command.clone(),
             keyboard_interactive_responder: None,
             host_key_verifier: HostKeyVerifier::default(),
             x11_forwarding: params.x11_forwarding.unwrap_or(false),
@@ -2057,6 +2278,8 @@ impl SshFormWindow {
         cx: &mut Context<Self>,
     ) {
         self.is_testing = true;
+        self.x11_test_status = None;
+        self.x11_retest_message = None;
         let target_host = params.host.clone();
         let mut config = self.build_ssh_connect_config(&params);
         config.host_key_verifier = host_key_verifier.clone();
@@ -2091,6 +2314,11 @@ impl SshFormWindow {
             )));
         } else if let Some(jump_fallback) = jump_fallback {
             config.keyboard_interactive_responder = Some(Arc::new(jump_fallback));
+        } else {
+            // 没有 TOTP 也没有跳板机时，仍有主机把密码放在 keyboard-interactive 里；
+            // 用当次表单里的密码应答，避免测试连接直接失败。
+            config.keyboard_interactive_responder =
+                Some(Arc::new(TestPasswordResponder::new(None, target_password)));
         }
         let window_handle = window.window_handle();
 
@@ -2098,12 +2326,16 @@ impl SshFormWindow {
             let spawn_result = Tokio::spawn_result(cx, async move {
                 let mut client = RusshClient::connect(config).await?;
                 let os_id = detect_remote_os_id(&mut client).await;
-                let x11_available = client.x11_forwarding().is_some();
+                let x11_probe = probe_connection_x11(&mut client).await;
                 client.disconnect().await?;
-                Ok::<(Option<String>, bool), anyhow::Error>((os_id, x11_available))
+                Ok::<_, anyhow::Error>((os_id, x11_probe))
             })
             .await;
 
+            let x11_state = match &spawn_result {
+                Ok((_, probe)) => X11ConnectionState::from_test(x11_requested, probe),
+                _ => None,
+            };
             let jump_mfa_request = match &spawn_result {
                 Err(error) if is_jump_mfa_required_error(error.as_ref()) => jump_mfa_capture.take(),
                 _ => None,
@@ -2114,12 +2346,12 @@ impl SshFormWindow {
             };
             let (test_result, x11_unavailable): (Result<Option<String>, String>, bool) =
                 match spawn_result {
-                    Ok((os_id, x11_available)) => (
+                    Ok((os_id, x11_probe)) => (
                         Ok(os_id),
                         connection_test_needs_xquartz_warning(
                             cfg!(target_os = "macos"),
                             x11_requested,
-                            x11_available,
+                            x11_probe.accepted(),
                         ),
                     ),
                     Err(error) => (Err(format_connection_error(&error, &target_host)), false),
@@ -2155,6 +2387,9 @@ impl SshFormWindow {
                             test_result.as_ref().ok().map(|_| signature.clone());
                         if let Ok(os_id) = &test_result {
                             this.detected_os_id = os_id.clone();
+                        }
+                        if let Some(x11_state) = x11_state {
+                            this.x11_test_status = Some(x11_state);
                         }
                         this.test_result = Some(test_result);
                     }
@@ -2797,6 +3032,149 @@ impl SshFormWindow {
         .detach();
     }
 
+    /// 私钥路径一行：输入框 + 选择本机文件按钮（路径只在本机使用，选文件比手输可靠）。
+    fn render_key_path_row(
+        &self,
+        label: &str,
+        input: &Entity<InputState>,
+        target: KeyPathTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_form_row(
+            label,
+            h_flex()
+                .id(target.drop_id())
+                .w_full()
+                .gap_2()
+                .on_drop(cx.listener(move |form, paths: &ExternalPaths, window, cx| {
+                    form.drop_key_path(target, paths, window, cx);
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(self.render_form_input(input)),
+                )
+                .child(
+                    Button::new(target.button_id())
+                        .icon(IconName::FolderOpen)
+                        .ghost()
+                        .on_click(cx.listener(move |form, _, window, cx| {
+                            form.browse_key_path(target, window, cx);
+                        }))
+                        .tooltip(t!("SSH.key_path_select_file").to_string()),
+                )
+                .child(
+                    Button::new(target.copy_button_id())
+                        .icon(IconName::Copy)
+                        .ghost()
+                        .on_click(cx.listener(move |form, _, window, cx| {
+                            form.copy_public_key_line(target, window, cx);
+                        }))
+                        .tooltip(t!("SSH.export_public_key").to_string()),
+                ),
+        )
+    }
+
+    /// 把当前私钥文件对应的公钥写进剪贴板，方便粘贴到服务器的 `authorized_keys`。
+    fn copy_public_key_line(
+        &mut self,
+        target: KeyPathTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = target.input(self).read(cx).text().to_string();
+        if path.trim().is_empty() {
+            window.push_notification(
+                Notification::warning(t!("SSH.export_public_key_need_path").to_string()),
+                cx,
+            );
+            return;
+        }
+        let passphrase = {
+            let text = target.passphrase_input(self).read(cx).text().to_string();
+            (!text.is_empty()).then_some(text)
+        };
+        let path = path.trim().to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    ssh::public_key_line_for_file(
+                        std::path::Path::new(&path),
+                        passphrase.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(public_key) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(public_key));
+                    window.push_notification(
+                        Notification::info(t!("SSH.export_public_key_copied").to_string()),
+                        cx,
+                    );
+                }
+                Err(error) => window.push_notification(
+                    Notification::error(
+                        t!("SSH.export_public_key_failed", error = format!("{error:#}"))
+                            .to_string(),
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// 打开系统文件选择器挑一个本机私钥文件，选中后写回对应输入框。
+    fn browse_key_path(
+        &mut self,
+        target: KeyPathTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = target.input(self).clone();
+        let future = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t!("SSH.key_path_select_file").to_string().into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = future.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path = path.to_string_lossy().to_string();
+            let _ = this.update_in(cx, |_, window, cx| {
+                input.update(cx, |state, cx| {
+                    state.set_value(path, window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 把拖进窗口的私钥文件路径写进对应输入框。
+    fn drop_key_path(
+        &mut self,
+        target: KeyPathTarget,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.paths().first() else {
+            return;
+        };
+        let path = path.to_string_lossy().to_string();
+        let input = target.input(self).clone();
+        input.update(cx, |state, cx| {
+            state.set_value(path, window, cx);
+        });
+        cx.notify();
+    }
+
     fn render_icon_selection_indicator(
         &self,
         id: String,
@@ -2953,19 +3331,138 @@ impl SshFormWindow {
     /// 渲染基本信息标签页
     fn render_basic_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let auth_method = self.auth_method;
+        let connection_mode = self.connection_mode;
         let credential_is_manual = self
             .credential_picker
             .read(cx)
             .selected_reference()
             .is_none();
+        // 钥匙串条目自带用户名时用户名一栏保持隐藏；没有用户名时放出来让用户填，
+        // 解析时会回退到这个值，否则连接必然因为缺用户名失败。
+        let username_from_keychain = self
+            .credential_picker
+            .read(cx)
+            .field_referenced(CredentialField::Username);
+        // 堡垒机直连时，基础信息的地址/端口/用户名/认证就是堡垒机登录信息。
+        let host_label = match connection_mode {
+            ConnectionMode::BastionDirect => t!("SSH.bastion_host"),
+            _ => t!("SSH.host"),
+        };
+        let port_label = match connection_mode {
+            ConnectionMode::BastionDirect => t!("SSH.bastion_port"),
+            _ => t!("SSH.port"),
+        };
+        // 堡垒机直连按所选格式切换资产字段语义与登录名提示：
+        // JumpServer 是 `用户#账号#资产`，H3C SecPath 是 `用户/资产地址/资产账号`。
+        let bastion_user_format = self.bastion_user_format;
+        let (bastion_hint, bastion_asset_label, bastion_account_label) = match bastion_user_format {
+            BastionUserFormat::JumpServer => (
+                t!("SSH.bastion_direct_hint").to_string(),
+                t!("SSH.bastion_asset").to_string(),
+                t!("SSH.bastion_account").to_string(),
+            ),
+            BastionUserFormat::H3cSecPath => (
+                t!("SSH.bastion_direct_hint_h3c").to_string(),
+                t!("SSH.bastion_asset_address").to_string(),
+                t!("SSH.bastion_account_h3c").to_string(),
+            ),
+        };
+        let username_label = match connection_mode {
+            ConnectionMode::BastionDirect => t!("SSH.bastion_username"),
+            _ => t!("SSH.username"),
+        };
+        let password_label = match connection_mode {
+            ConnectionMode::BastionDirect => t!("SSH.bastion_password"),
+            _ => t!("SSH.password"),
+        };
 
         v_flex()
             .w_full()
             .gap_2()
             .child(self.render_form_row(&t!("SSH.name"), self.render_form_input(&self.name_input)))
             .child(self.render_form_row(&t!("SSH.icon"), self.render_icon_picker(cx)))
-            .child(self.render_form_row(&t!("SSH.host"), self.render_form_input(&self.host_input)))
-            .child(self.render_form_row(&t!("SSH.port"), self.render_form_input(&self.port_input)))
+            .child(
+                self.render_form_row(
+                    &t!("SSH.connection_mode"),
+                    h_flex()
+                        .gap_4()
+                        .flex_wrap()
+                        .child(
+                            Radio::new("connection-mode-direct")
+                                .label(t!("SSH.connection_mode_direct").to_string())
+                                .checked(connection_mode == ConnectionMode::Direct)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_connection_mode(ConnectionMode::Direct, cx);
+                                })),
+                        )
+                        .child(
+                            Radio::new("connection-mode-jump")
+                                .label(t!("SSH.connection_mode_jump").to_string())
+                                .checked(connection_mode == ConnectionMode::Jump)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_connection_mode(ConnectionMode::Jump, cx);
+                                })),
+                        )
+                        .child(
+                            Radio::new("connection-mode-bastion")
+                                .label(t!("SSH.connection_mode_bastion").to_string())
+                                .checked(connection_mode == ConnectionMode::BastionDirect)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_connection_mode(ConnectionMode::BastionDirect, cx);
+                                })),
+                        ),
+                ),
+            )
+            .child(self.render_form_row(&host_label, self.render_form_input(&self.host_input)))
+            .child(self.render_form_row(&port_label, self.render_form_input(&self.port_input)))
+            .when(connection_mode == ConnectionMode::BastionDirect, |this| {
+                this.child(
+                    self.render_form_row(
+                        &t!("SSH.bastion_type"),
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .child(
+                                Radio::new("bastion-format-jumpserver")
+                                    .label(t!("SSH.bastion_type_jumpserver").to_string())
+                                    .checked(bastion_user_format == BastionUserFormat::JumpServer)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_bastion_user_format(
+                                            BastionUserFormat::JumpServer,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Radio::new("bastion-format-h3c")
+                                    .label(t!("SSH.bastion_type_h3c").to_string())
+                                    .checked(bastion_user_format == BastionUserFormat::H3cSecPath)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_bastion_user_format(
+                                            BastionUserFormat::H3cSecPath,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+                )
+                .child(
+                    h_flex().justify_center().child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(bastion_hint),
+                    ),
+                )
+                .child(self.render_form_row(
+                    &bastion_asset_label,
+                    self.render_form_input(&self.bastion_asset_input),
+                ))
+                .child(self.render_form_row(
+                    &bastion_account_label,
+                    self.render_form_input(&self.bastion_account_input),
+                ))
+            })
             .child(self.render_form_row(&t!("SSH.keychain"), self.credential_picker.clone()))
             .when(credential_is_manual, |form| {
                 form.child(self.render_form_row(
@@ -2973,10 +3470,10 @@ impl SshFormWindow {
                     Select::new(&self.auth_method_select).w_full(),
                 ))
             })
-            .when(credential_is_manual, |form| {
+            .when(!username_from_keychain, |form| {
                 form.child(
                     self.render_form_row(
-                        &t!("SSH.username"),
+                        &username_label,
                         h_flex()
                             .w_full()
                             .items_center()
@@ -2987,28 +3484,39 @@ impl SshFormWindow {
                                     .flex_1()
                                     .child(self.render_form_input(&self.username_input)),
                             )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .child(
-                                        Checkbox::new("save-username")
-                                            .label(t!("SSH.save_username_desc").to_string())
-                                            .checked(self.save_username)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_username = !this.save_username;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("save-username-help")
-                                            .icon(IconName::Info)
-                                            .ghost()
-                                            .xsmall()
-                                            .tooltip(t!("SSH.save_username_hint").to_string()),
-                                    ),
-                            ),
+                            .when(credential_is_manual, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Checkbox::new("save-username")
+                                                .label(t!("SSH.save_username_desc").to_string())
+                                                .checked(self.save_username)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_username = !this.save_username;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("save-username-help")
+                                                .icon(IconName::Info)
+                                                .ghost()
+                                                .xsmall()
+                                                .tooltip(t!("SSH.save_username_hint").to_string()),
+                                        ),
+                                )
+                            })
+                            .when(!credential_is_manual, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t!("SSH.username_missing_in_keychain").to_string()),
+                                )
+                            }),
                     ),
                 )
             })
@@ -3017,7 +3525,7 @@ impl SshFormWindow {
                 |this| {
                     this.child(
                         self.render_form_row(
-                            &t!("SSH.password"),
+                            &password_label,
                             h_flex()
                                 .w_full()
                                 .items_center()
@@ -3063,7 +3571,7 @@ impl SshFormWindow {
                 |this| {
                     this.child(
                         self.render_form_row(
-                            &t!("SSH.password"),
+                            &password_label,
                             h_flex()
                                 .w_full()
                                 .items_center()
@@ -3102,9 +3610,11 @@ impl SshFormWindow {
                                 ),
                         ),
                     )
-                    .child(self.render_form_row(
+                    .child(self.render_key_path_row(
                         &t!("SSH.key_path"),
-                        self.render_form_input(&self.key_path_input),
+                        &self.key_path_input,
+                        KeyPathTarget::Primary,
+                        cx,
                     ))
                     .child(self.render_form_row(
                         &t!("SSH.passphrase"),
@@ -3123,9 +3633,11 @@ impl SshFormWindow {
             .when(
                 credential_is_manual && auth_method == AuthMethodSelection::PrivateKey,
                 |this| {
-                    this.child(self.render_form_row(
+                    this.child(self.render_key_path_row(
                         &t!("SSH.key_path"),
-                        self.render_form_input(&self.key_path_input),
+                        &self.key_path_input,
+                        KeyPathTarget::Primary,
+                        cx,
                     ))
                     .child(self.render_form_row(
                         &t!("SSH.passphrase"),
@@ -3254,32 +3766,36 @@ impl SshFormWindow {
 
     /// 渲染跳板机标签页
     fn render_jump_server_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let enable_jump = self.enable_jump_server;
+        let connection_mode = self.connection_mode;
         let jump_auth_method = self.jump_auth_method;
+        let jump_tab_hint = match connection_mode {
+            ConnectionMode::Jump => t!("SSH.jump_tab_enabled_hint").to_string(),
+            ConnectionMode::BastionDirect => t!("SSH.jump_tab_bastion_hint").to_string(),
+            ConnectionMode::Direct => t!("SSH.jump_tab_disabled_hint").to_string(),
+        };
         let jump_credential_is_manual = self
             .jump_credential_picker
             .read(cx)
             .selected_reference()
             .is_none();
+        // 与主连接一致：钥匙串条目没有用户名时把这一栏放出来。
+        let jump_username_from_keychain = self
+            .jump_credential_picker
+            .read(cx)
+            .field_referenced(CredentialField::Username);
 
         v_flex()
             .w_full()
             .gap_2()
             .child(
-                self.render_form_row(
-                    &t!("SSH.enable_jump_server"),
-                    Checkbox::new("enable-jump")
-                        .checked(enable_jump)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.enable_jump_server = !this.enable_jump_server;
-                            if !this.enable_jump_server {
-                                this.clear_jump_mfa_fields();
-                            }
-                            cx.notify();
-                        })),
+                h_flex().justify_center().child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(jump_tab_hint),
                 ),
             )
-            .when(enable_jump, |this| {
+            .when(connection_mode == ConnectionMode::Jump, |this| {
                 this.child(self.render_form_row(
                     &t!("SSH.jump_host"),
                     self.render_form_input(&self.jump_host_input),
@@ -3291,121 +3807,38 @@ impl SshFormWindow {
                 .child(
                     self.render_form_row(&t!("SSH.keychain"), self.jump_credential_picker.clone()),
                 )
-                .when(jump_credential_is_manual, |form| {
-                    form.child(self.render_form_row(
-                        &t!("SSH.jump_username"),
-                        self.render_form_input(&self.jump_username_input),
-                    ))
+                .when(!jump_username_from_keychain, |form| {
+                    form.child(
+                        self.render_form_row(
+                            &t!("SSH.jump_username"),
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(self.render_form_input(&self.jump_username_input)),
+                                )
+                                .when(!jump_credential_is_manual, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                t!("SSH.username_missing_in_keychain").to_string(),
+                                            ),
+                                    )
+                                }),
+                        ),
+                    )
                 })
-                .child(
-                    self.render_form_row(
-                        &t!("SSH.jump_auth_method"),
-                        h_flex()
-                            .gap_4()
-                            .flex_wrap()
-                            .child(
-                                Radio::new("jump-no-auth")
-                                    .label(t!("SSH.none_auth").to_string())
-                                    .checked(jump_auth_method == AuthMethodSelection::None)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::None,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-password")
-                                    .label(t!("SSH.password").to_string())
-                                    .checked(jump_auth_method == AuthMethodSelection::Password)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::Password,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-password-and-private-key")
-                                    .label(t!("SSH.password_and_private_key").to_string())
-                                    .checked(
-                                        jump_auth_method
-                                            == AuthMethodSelection::PasswordAndPrivateKey,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::PasswordAndPrivateKey,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-private-key")
-                                    .label(t!("SSH.private_key").to_string())
-                                    .checked(jump_auth_method == AuthMethodSelection::PrivateKey)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::PrivateKey,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-private-key-content")
-                                    .label(t!("SSH.private_key_content").to_string())
-                                    .checked(
-                                        jump_auth_method == AuthMethodSelection::PrivateKeyContent,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::PrivateKeyContent,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-agent")
-                                    .label(t!("SSH.agent").to_string())
-                                    .checked(jump_auth_method == AuthMethodSelection::Agent)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::Agent,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-pageant")
-                                    .label(t!("SSH.pageant").to_string())
-                                    .checked(jump_auth_method == AuthMethodSelection::Pageant)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::Pageant,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Radio::new("jump-auto-publickey")
-                                    .label(t!("SSH.auto_publickey").to_string())
-                                    .checked(jump_auth_method == AuthMethodSelection::AutoPublicKey)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_jump_auth_method(
-                                            AuthMethodSelection::AutoPublicKey,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    ),
-                )
+                .child(self.render_form_row(
+                    &t!("SSH.jump_auth_method"),
+                    Select::new(&self.jump_auth_method_select).w_full(),
+                ))
                 .when(
                     jump_credential_is_manual && jump_auth_method == AuthMethodSelection::Password,
                     |this| {
@@ -3429,9 +3862,11 @@ impl SshFormWindow {
                                     .mask_toggle(),
                             ),
                         )
-                        .child(self.render_form_row(
+                        .child(self.render_key_path_row(
                             &t!("SSH.jump_key_path"),
-                            self.render_form_input(&self.jump_key_path_input),
+                            &self.jump_key_path_input,
+                            KeyPathTarget::Jump,
+                            cx,
                         ))
                         .child(
                             self.render_form_row(
@@ -3454,9 +3889,11 @@ impl SshFormWindow {
                     jump_credential_is_manual
                         && jump_auth_method == AuthMethodSelection::PrivateKey,
                     |this| {
-                        this.child(self.render_form_row(
+                        this.child(self.render_key_path_row(
                             &t!("SSH.jump_key_path"),
-                            self.render_form_input(&self.jump_key_path_input),
+                            &self.jump_key_path_input,
+                            KeyPathTarget::Jump,
+                            cx,
                         ))
                         .child(
                             self.render_form_row(
@@ -3553,12 +3990,14 @@ impl SshFormWindow {
     ///
     /// SFTP 与 FTP 两个分支互斥渲染；切换协议只改变可见性，不会清空另一侧已填内容。
     fn render_remote_files_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_ftp = self
+        let protocol = self
             .remote_file_protocol_select
             .read(cx)
             .selected_value()
             .copied()
-            .is_some_and(|protocol| protocol == RemoteFileProtocolSelection::Ftp);
+            .unwrap_or_default();
+        let is_scp = protocol == RemoteFileProtocolSelection::Scp;
+        let is_ftp = protocol == RemoteFileProtocolSelection::Ftp;
         let use_custom = self.sftp_account_use_custom;
 
         let sftp_branch = v_flex()
@@ -3614,6 +4053,27 @@ impl SshFormWindow {
                     ),
                 )
             });
+
+        // SCP 复用 SSH 连接的认证信息，只需说明它的能力边界。
+        let scp_branch = v_flex()
+            .debug_selector(|| "ssh-remote-files-scp-branch".to_string())
+            .w_full()
+            .gap_2()
+            .child(
+                self.render_form_row(
+                    &t!("SSH.sftp_default_directory"),
+                    self.render_form_input(&self.sftp_default_directory_input),
+                )
+                .debug_selector(|| "ssh-scp-default-directory-row".to_string()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("SSH.scp_desc").to_string()),
+            );
 
         let ftp_username_referenced = self
             .ftp_credential_picker
@@ -3732,7 +4192,10 @@ impl SshFormWindow {
                 )
                 .debug_selector(|| "ssh-open-mode-row".to_string()),
             )
-            .when(!is_ftp, move |this| this.child(sftp_branch))
+            .when(protocol == RemoteFileProtocolSelection::Sftp, move |this| {
+                this.child(sftp_branch)
+            })
+            .when(is_scp, move |this| this.child(scp_branch))
             .when(is_ftp, move |this| this.child(ftp_branch))
     }
 
@@ -3759,6 +4222,17 @@ impl SshFormWindow {
                             cx.notify();
                         })),
                 ),
+            )
+            .child(self.render_form_row(
+                &t!("SSH.proxy_command"),
+                self.render_form_input(&self.proxy_command_input),
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("SSH.proxy_command_desc").to_string()),
             )
             .when(enable_proxy, |this| {
                 this.child(
@@ -3921,6 +4395,34 @@ impl SshFormWindow {
             )
             .child(
                 self.render_form_row(
+                    &t!("SSH.isolate_session"),
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_start()
+                        .child(
+                            div().flex_shrink_0().child(
+                                Checkbox::new("isolate-session")
+                                    .checked(self.isolate_session)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.isolate_session = !this.isolate_session;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!("SSH.isolate_session_desc").to_string()),
+                        ),
+                )
+                .debug_selector(|| "ssh-isolate-session-row".to_string()),
+            )
+            .child(
+                self.render_form_row(
                     &t!("SSH.x11_forwarding"),
                     h_flex()
                         .w_full()
@@ -4066,6 +4568,68 @@ fn mfa_prompt_label(prompt: &str) -> String {
     }
 }
 
+impl SshFormWindow {
+    fn retest_x11_server(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.x11_retest_message = Some(t!("SSH.x11_retesting").to_string());
+        cx.notify();
+        let task = Tokio::spawn_result(cx, async move { Ok(ssh::resolve_external().await) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let status = match task.await {
+                Ok(resolution) => resolution.status,
+                Err(error) => ssh::X11ForwardingStatus::Disabled {
+                    reason: error.to_string(),
+                },
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(state) = this.x11_test_status.as_mut() {
+                    state.refresh_external(status);
+                }
+                this.x11_retest_message = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_x11_status(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let state = self.x11_test_status.as_ref()?;
+        let disabled = matches!(state.status, ssh::X11ForwardingStatus::Disabled { .. });
+        let color = if disabled {
+            cx.theme().danger
+        } else {
+            cx.theme().success
+        };
+        let retest_button = Some(
+            Button::new("ssh-x11-retest")
+                .label(t!("SSH.x11_retest").to_string())
+                .small()
+                .on_click(cx.listener(Self::retest_x11_server)),
+        );
+        Some(
+            v_flex()
+                .mx_6()
+                .pb_2()
+                .gap_1()
+                .child(div().text_sm().text_color(color).child(state.label()))
+                .children(
+                    state
+                        .guidance_keys()
+                        .iter()
+                        .map(|key| div().child(t!(*key).to_string())),
+                )
+                .when(cfg!(target_os = "macos"), |this| {
+                    this.child(t!("SSH.x11_macos_xquartz_guidance").to_string())
+                })
+                .when_some(retest_button, |this, button| this.child(button))
+                .when_some(self.x11_retest_message.clone(), |this, message| {
+                    this.child(div().text_color(cx.theme().muted_foreground).child(message))
+                })
+                .text_xs()
+                .into_any_element(),
+        )
+    }
+}
+
 impl Focusable for SshFormWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -4079,6 +4643,7 @@ impl Render for SshFormWindow {
         let is_busy = is_testing || is_uninstalling_shell_integration;
         let active_tab = self.active_tab;
 
+        let x11_status_element = self.render_x11_status(cx);
         let test_result_element = match &self.test_result {
             Some(Ok(os_id)) => Some(
                 h_flex()
@@ -4191,6 +4756,7 @@ impl Render for SshFormWindow {
             .when_some(test_result_element, |this, elem| {
                 this.child(h_flex().justify_center().pb_2().child(elem))
             })
+            .when_some(x11_status_element, |this, elem| this.child(elem))
             .when_some(uninstall_result_element, |this, elem| {
                 this.child(div().w_full().min_w_0().px_6().pb_2().child(elem))
             })
@@ -4308,9 +4874,10 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use one_core::settings::AppSettings;
     use one_core::storage::{
-        ConnectionType, CredentialReference, FtpParams, JumpServerConfig, PreferredOpenMode,
-        RemoteFileParams, RemoteFileProtocol as StoredRemoteFileProtocol, SftpAccount,
-        SshAuthMethod, SshElevationExpect, SshParams, StoredConnection, StoredTerminalEncoding,
+        BastionTarget, BastionUserFormat, ConnectionType, CredentialReference, FtpParams,
+        JumpMode as StorageJumpMode, JumpServerConfig, PreferredOpenMode, RemoteFileParams,
+        RemoteFileProtocol as StoredRemoteFileProtocol, SftpAccount, SshAuthMethod,
+        SshElevationExpect, SshParams, StoredConnection, StoredTerminalEncoding,
         StoredTerminalType,
     };
     use rust_i18n::t;
@@ -4341,6 +4908,7 @@ mod tests {
             default_directory: Some("/tmp".to_string()),
             init_script: Some("pwd".to_string()),
             disable_shell_integration: None,
+            isolate_session: None,
             jump_server: None,
             proxy: None,
             os_id: None,
@@ -4351,6 +4919,7 @@ mod tests {
             forward_agent: None,
             agent_forward_key: None,
             account_expect: Default::default(),
+            proxy_command: None,
         }
     }
 
@@ -4493,6 +5062,94 @@ mod tests {
                 "credential_is_manual && auth_method == AuthMethodSelection::AutoPublicKey"
             )
         );
+    }
+
+    #[gpui::test]
+    fn ssh_keychain_without_username_requires_the_connection_username(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.username = String::new();
+        params.credential_reference = Some(CredentialReference {
+            credential_id: 9,
+            username: false,
+            password: true,
+            ..Default::default()
+        });
+        let initial_connection = StoredConnection::new_ssh("no-username".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: Some(initial_connection),
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        // 钥匙串条目没有用户名时，表单必须要求在这里补一个，不能带着空用户名保存。
+        assert!(
+            form.read_with(cx, |form, cx| form.build_ssh_params(cx))
+                .is_none(),
+            "empty username with a username-less keychain entry must block saving"
+        );
+
+        form.update_in(cx, |form, window, cx| {
+            form.username_input.update(cx, |state, cx| {
+                state.set_value("vault-fallback", window, cx)
+            });
+        });
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("填写用户名后应能构建参数");
+        assert_eq!(built.username, "vault-fallback");
+        assert!(built.credential_reference.is_some());
+    }
+
+    #[gpui::test]
+    fn ssh_keychain_with_username_keeps_the_username_optional(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.username = String::new();
+        params.credential_reference = Some(CredentialReference {
+            credential_id: 9,
+            username: true,
+            password: true,
+            ..Default::default()
+        });
+        let initial_connection =
+            StoredConnection::new_ssh("has-username".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: Some(initial_connection),
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        // 钥匙串条目自带用户名时，连接表单里的用户名仍然可以不填。
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("钥匙串自带用户名时应能构建参数");
+        assert_eq!(built.username, "");
+        assert!(built.credential_reference.is_some());
     }
 
     #[test]
@@ -5113,6 +5770,8 @@ mod tests {
             auth_method: SshAuthMethod::Password {
                 password: "jump-secret".to_string(),
             },
+            mode: Default::default(),
+            bastion: None,
         });
         let initial_connection =
             StoredConnection::new_ssh("disabled-jump".to_string(), params, None);
@@ -5132,7 +5791,11 @@ mod tests {
         });
 
         form.read_with(cx, |form, _| {
-            assert!(!form.enable_jump_server, "停用的跳板机不应自动启用");
+            assert_eq!(
+                form.connection_mode,
+                super::ConnectionMode::Direct,
+                "停用的跳板机不应自动启用"
+            );
         });
         form.read_with(cx, |form, cx| {
             assert_eq!(form.jump_host_input.read(cx).text(), "jump.example.com");
@@ -5156,7 +5819,7 @@ mod tests {
 
         // 重新启用保存：同一份数据切换到生效的 jump_server
         form.update(cx, |form, cx| {
-            form.enable_jump_server = true;
+            form.connection_mode = super::ConnectionMode::Jump;
             cx.notify();
         });
         let enabled = form
@@ -5963,5 +6626,171 @@ mod tests {
         // 仍保存为 SshSftp 连接类型，不产生独立的 FTP 连接类型。
         let conn = StoredConnection::new_ssh("same-record".to_string(), built, None);
         assert_eq!(conn.connection_type, ConnectionType::SshSftp);
+    }
+
+    #[gpui::test]
+    fn ssh_form_saves_scp_protocol_without_extra_params(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.remote_file = Some(RemoteFileParams {
+            protocol: StoredRemoteFileProtocol::Scp,
+            ftp: None,
+        });
+        let initial_connection = StoredConnection::new_ssh("scp-file".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: Some(initial_connection.clone()),
+                    initial_connection: None,
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        // 编辑已有 SCP 连接：回填后原样保存，且不写入 FTP 参数。
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("SCP 连接应能构建参数");
+        assert_eq!(built.remote_file_protocol(), StoredRemoteFileProtocol::Scp);
+        assert!(built.ftp_params().is_none());
+        let envelope = built.remote_file.as_ref().expect("SCP 协议应写入 envelope");
+        assert_eq!(envelope.protocol, StoredRemoteFileProtocol::Scp);
+        assert!(envelope.ftp.is_none());
+
+        let conn = StoredConnection::new_ssh("same-record".to_string(), built, None);
+        assert_eq!(conn.connection_type, ConnectionType::SshSftp);
+    }
+
+    /// 堡垒机直连：基础信息就是堡垒机登录信息，保存时由它派生 jump_server。
+    #[gpui::test]
+    fn ssh_form_bastion_direct_derives_jump_config_from_basic_info(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.host = "10.2.5.220".to_string();
+        params.port = 2222;
+        params.username = "hufei".to_string();
+        params.auth_method = SshAuthMethod::Password {
+            password: "bastion-secret".to_string(),
+        };
+        params.jump_server = Some(JumpServerConfig {
+            host: "10.2.5.220".to_string(),
+            port: 2222,
+            username: "hufei".to_string(),
+            credential_reference: None,
+            auth_method: SshAuthMethod::Password {
+                password: "bastion-secret".to_string(),
+            },
+            mode: StorageJumpMode::BastionDirect,
+            bastion: Some(BastionTarget {
+                asset: "0e85eca7-422a-4cdb-8e4c-8e3ff68eee39".to_string(),
+                account: "root".to_string(),
+                user_format: BastionUserFormat::JumpServer,
+            }),
+        });
+        let initial_connection =
+            StoredConnection::new_ssh("bastion-direct".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: Some(initial_connection),
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        form.read_with(cx, |form, _| {
+            assert_eq!(
+                form.connection_mode,
+                super::ConnectionMode::BastionDirect,
+                "已保存的堡垒机直连应在基础信息里回显为对应单选"
+            );
+        });
+
+        let built = form
+            .read_with(cx, |form, cx| form.build_ssh_params(cx))
+            .expect("堡垒机直连表单应能构建参数");
+        assert_eq!(built.host, "10.2.5.220");
+        assert_eq!(built.port, 2222);
+        assert_eq!(built.username, "hufei");
+        let jump = built
+            .jump_server
+            .expect("堡垒机直连应把基础信息写成 jump_server");
+        assert_eq!(jump.mode, StorageJumpMode::BastionDirect);
+        assert_eq!(jump.host, "10.2.5.220");
+        assert_eq!(jump.port, 2222);
+        assert_eq!(
+            jump.bastion_login_username().as_deref(),
+            Some("hufei#root#0e85eca7-422a-4cdb-8e4c-8e3ff68eee39")
+        );
+        assert!(
+            built.disabled_jump_server.is_none(),
+            "堡垒机直连是生效模式，不应落到停用暂存里"
+        );
+    }
+
+    /// 堡垒机直连缺资产或账号时渲染不出登录名，保存必须被拦住。
+    #[gpui::test]
+    fn ssh_form_bastion_direct_requires_asset_and_account(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(AppSettings::default());
+            gpui_component::init(cx);
+        });
+        let mut params = sample_params();
+        params.host = "10.2.5.220".to_string();
+        params.port = 2222;
+        params.username = "hufei".to_string();
+        params.auth_method = SshAuthMethod::Password {
+            password: "bastion-secret".to_string(),
+        };
+        params.jump_server = Some(JumpServerConfig {
+            host: "10.2.5.220".to_string(),
+            port: 2222,
+            username: "hufei".to_string(),
+            credential_reference: None,
+            auth_method: SshAuthMethod::Password {
+                password: "bastion-secret".to_string(),
+            },
+            mode: StorageJumpMode::BastionDirect,
+            bastion: None,
+        });
+        let initial_connection =
+            StoredConnection::new_ssh("bastion-incomplete".to_string(), params, None);
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            super::SshFormWindow::new(
+                super::SshFormWindowConfig {
+                    initial_workspace_id: None,
+                    editing_connection: None,
+                    initial_connection: Some(initial_connection),
+                    on_saved: None,
+                    workspaces: Vec::new(),
+                    teams: Vec::new(),
+                },
+                window,
+                cx,
+            )
+        });
+
+        assert!(
+            form.read_with(cx, |form, cx| form.build_ssh_params(cx))
+                .is_none(),
+            "缺资产/账号的堡垒机直连不应通过保存校验"
+        );
     }
 }

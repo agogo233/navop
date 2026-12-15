@@ -431,7 +431,9 @@ mod tests {
     }
 
     fn ssh_params(auth_method: SshAuthMethod) -> SshParams {
-        SshParams { otp: None,
+        SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -464,12 +466,15 @@ mod tests {
                     password: "jump-secret".to_string(),
                 },
                 credential_reference: None,
+                mode: Default::default(),
+                bastion: None,
             }),
             proxy: None,
             os_id: None,
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         }
     }
 

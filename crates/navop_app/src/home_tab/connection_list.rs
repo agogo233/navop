@@ -45,13 +45,15 @@ impl HomePage {
             "conn-list-item"
         };
         let row_id = SharedString::from(format!("{row_id}-{}", conn_id.unwrap_or(0)));
+        let host_metrics =
+            self.render_host_metrics_detail(&conn, &format!("{row_id}-host-metrics"), cx);
 
         let row = h_flex()
             .id(row_id.clone())
             .w_full()
             .px_3p5()
-            .py_2p5()
-            .rounded(px(10.0))
+            .py_2()
+            .rounded(px(8.0))
             .border_1()
             .border_color(cx.theme().border)
             .items_center()
@@ -62,6 +64,32 @@ impl HomePage {
             .when(is_selected, |this| this.bg(cx.theme().list_active))
             .when(!is_selected, |this| this.hover(|style| style.bg(hover_bg)))
             .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _event: &gpui::MouseDownEvent, _, _cx| {
+                    if batch_mode && can_manage {
+                        if let Some(id) = conn_id {
+                            this.begin_drag_selection(id);
+                        }
+                    }
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    if batch_mode
+                        && can_manage
+                        && event.pressed_button == Some(gpui::MouseButton::Left)
+                    {
+                        this.drag_toggle_connection(conn_id, cx);
+                    }
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _event: &gpui::MouseUpEvent, _, _cx| {
+                    this.finish_drag_selection();
+                }),
+            )
             .on_double_click(cx.listener(move |this, _, window, cx| {
                 // 平台只按时间与坐标判定双击：第一次点击若落在刚关闭的快捷打开
                 // 对话框上，第二次点击穿透到这里时 click_count 仍是 2。只有本项
@@ -80,6 +108,13 @@ impl HomePage {
                 }
             }))
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                // 拖选取反已经处理过本次整段选择：吞掉这次 click，不要把它替换成单选。
+                if this.suppress_next_click {
+                    this.suppress_next_click = false;
+                    this.selected_connection_id = conn_id;
+                    cx.notify();
+                    return;
+                }
                 this.connection_double_click
                     .record_click(conn_id, Instant::now());
                 if batch_mode && can_manage {
@@ -131,8 +166,6 @@ impl HomePage {
                 div()
                     .size(gpui::rems(2.25))
                     .rounded(px(8.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
                     .bg(cx.theme().muted)
                     .flex()
                     .flex_shrink_0()
@@ -169,15 +202,24 @@ impl HomePage {
                             .child(actions),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
+                        h_flex()
                             .w_full()
                             .min_w_0()
-                            .child(self.connection_info_text(&conn)),
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink(1.0)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.connection_info_text(&conn)),
+                            )
+                            .when_some(host_metrics, |this, metrics| this.child(metrics)),
                     ),
             );
         match conn_id {

@@ -26,10 +26,13 @@ pub use model::{
 };
 pub use shell::{
     ShellAppOpener, close_shell_extension, finish_shell_extension, open_shell_app,
-    open_shell_app_in_container, open_shell_app_with_context, register_shell_app_opener,
+    open_shell_app_in_container, open_shell_app_in_new_tab, open_shell_app_with_context,
+    register_shell_app_opener,
 };
 pub use view::{ExtensionManagerMode, ExtensionManagerView};
 
+#[cfg(test)]
+mod composite_marketplace_tests;
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -108,6 +111,28 @@ mod tests {
 
         assert_eq!(1, filtered.len());
         assert_eq!("sql-tools", filtered[0].name);
+    }
+
+    #[test]
+    fn installed_filter_matches_composite_display_name() {
+        let installed = vec![
+            summary(
+                ExtensionKind::Composite,
+                "com.example.docker-tools",
+                "1.0.0",
+            )
+            .with_display_name("Docker Tools")
+            .with_description("Container helpers"),
+            summary(ExtensionKind::Composite, "com.example.other", "1.0.0")
+                .with_display_name("Other Tools")
+                .with_description("Unrelated"),
+        ];
+
+        let filtered = filter_installed(&installed, "docker", Some(ExtensionKind::Composite));
+
+        assert_eq!(1, filtered.len());
+        assert_eq!("com.example.docker-tools", filtered[0].name);
+        assert_eq!("Docker Tools", filtered[0].display_name);
     }
 
     #[test]

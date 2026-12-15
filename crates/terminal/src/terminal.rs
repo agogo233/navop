@@ -22,8 +22,8 @@ use one_core::app_dirs;
 use one_core::gpui_tokio::Tokio;
 use one_core::settings::AppSettings;
 use one_core::storage::models::{
-    ActiveConnections, ProxyType as StorageProxyType, SerialParams, SshAccountExpect,
-    SshAgentForwardKey, SshAuthMethod, StoredConnection, TelnetParams,
+    ActiveConnections, SerialParams, SshAccountExpect, SshAgentForwardKey, SshAuthMethod,
+    StoredConnection, TelnetParams,
 };
 use one_core::storage::{
     GlobalStorageState, TerminalCommandHistoryRepository, TerminalCommandHistorySort,
@@ -48,7 +48,8 @@ use std::path::Path;
 use crate::encoding::TerminalEncoding;
 use crate::history::{
     HistoryEntry, PERSISTED_HISTORY_LIMIT, SESSION_HISTORY_LIMIT, ShellHistoryFormat,
-    collect_history_search_results, collect_history_suggestions_with_cwd, collect_recent_history,
+    bash_history_epoch_marker, collect_history_search_results,
+    collect_history_suggestions_with_cwd, collect_recent_history, normalize_history_command,
     normalize_recorded_command, parse_shell_history, push_rich_history_entry,
 };
 use crate::line_timeline::{LineTimelineSample, SharedLineTimeline};
@@ -70,6 +71,10 @@ use crate::session_logging::{
 #[cfg(not(target_os = "windows"))]
 use crate::shell_integration::embedded_shell_integration_script;
 use crate::ssh_backend::{SshBackendConnect, is_keyboard_interactive_transport_closed_failure};
+use crate::tmux::{
+    TmuxControlEvent, TmuxControllerHandle, TmuxSessionState, TmuxTarget, discover_tmux_client,
+    open_control_transport, spawn_tmux_control,
+};
 #[cfg(target_os = "windows")]
 use crate::windows_environment::{
     environment_value, merge_environment_overrides, refreshed_windows_environment,
@@ -86,13 +91,13 @@ use crate::{
     TerminalTransferCancelHandle,
 };
 pub use ssh::{
-    AgentIdentity, JumpServerConnectConfig, ProxyConnectConfig, ProxyType, PtyConfig, SshAuth,
-    SshConnectConfig,
+    AgentIdentity, BastionUserFormat as SshBastionUserFormat, JumpMode as SshJumpMode,
+    JumpServerConnectConfig, ProxyConnectConfig, ProxyType, PtyConfig, SshAuth, SshConnectConfig,
 };
 use ssh::{
     ChannelEvent, HostKeyDetails, HostKeyIdentity, HostKeyRejection, HostKeyVerifier,
     KeyboardInteractiveRequest, KeyboardInteractiveResponder, KeyboardInteractiveTarget,
-    SshChannel, SshSessionManager,
+    RusshClient, SshChannel, SshClient, SshSessionManager,
 };
 
 /// Terminal 发出的事件，供 TerminalView 订阅
@@ -128,16 +133,26 @@ pub enum TerminalModelEvent {
     TitleChanged(String),
     /// 终端响铃
     Bell,
+    /// 终端程序发出的桌面通知（OSC 9 / OSC 777）
+    Notification(crate::osc::TerminalNotification),
     /// 子进程已退出
     ChildExit(i32),
     /// 成功命令历史已写入数据库
     CommandHistoryChanged,
+    /// 远端/本地 shell 历史文件没有读到任何命令（issue #570）
+    ///
+    /// 常见于堡垒机、网络设备：它们既不发 shell 集成（拿不到 OSC 133），
+    /// 也可能禁止 `sh -lc` 或把历史写到别处。视图层据此给出一次性提示，
+    /// 而不是让历史面板静静地空着。
+    ShellHistoryUnavailable,
     /// 终端程序请求存储到剪贴板
     ClipboardStore(String),
     /// 远程工作目录变更（OSC 7），带上报主机名
     WorkingDirChanged(crate::osc::ReportedWorkingDir),
     /// 会话锁定/解锁状态变化
     LockStateChanged,
+    /// tmux 控制通道状态变化；None 表示已断开。
+    TmuxChanged(Option<TmuxSessionState>),
 }
 
 /// 终端连接状态
@@ -289,6 +304,9 @@ pub struct SshTerminalConfig {
     /// 主机的一次性验证码（TOTP）密钥；配置后 keyboard-interactive 里的
     /// 验证码提示由客户端本地生成并自动应答。
     pub otp: Option<otp::OtpSecret>,
+    /// 每个标签使用独立 SSH 连接：为 `true` 时不进入应用级共享会话服务，
+    /// 避免堡垒机把登录/资产绑定串到其他标签（issue #717）。
+    pub isolate_session: bool,
 }
 
 pub struct SshConnectionUpdate {
@@ -354,6 +372,8 @@ struct ResolvedSshConnection {
     init_commands: Option<String>,
     connection_id: Option<i64>,
     connection_name: String,
+    /// 仓库凭据修订号；临时连接为 `None`，用于派生共享租约身份。
+    credential_revision: Option<i64>,
 }
 
 struct SshConnectTask {
@@ -368,35 +388,6 @@ struct SshConnectTask {
     init_commands: Option<String>,
     recording_tap: Option<RecordingTap>,
     generation: u64,
-}
-
-fn ssh_auth_from_storage(auth: SshAuthMethod) -> SshAuth {
-    match auth {
-        SshAuthMethod::Password { password } => SshAuth::Password(password),
-        SshAuthMethod::PrivateKey {
-            key_path,
-            passphrase,
-        } => SshAuth::PrivateKey {
-            key_path,
-            passphrase,
-            certificate_path: None,
-        },
-        SshAuthMethod::PrivateKeyContent {
-            private_key,
-            passphrase,
-        } => SshAuth::PrivateKeyContent {
-            private_key,
-            passphrase,
-            certificate_path: None,
-        },
-        SshAuthMethod::Agent => SshAuth::Agent,
-        SshAuthMethod::Pageant => SshAuth::Pageant,
-        SshAuthMethod::AutoPublicKey => SshAuth::AutoPublicKey,
-        SshAuthMethod::None => SshAuth::None,
-        SshAuthMethod::Chain(steps) => {
-            SshAuth::Chain(steps.into_iter().map(ssh_auth_from_storage).collect())
-        }
-    }
 }
 
 fn password_from_ssh_auth(auth: &SshAuth) -> Option<String> {
@@ -716,6 +707,7 @@ fn resolve_ssh_connection(
         password: params.prompts_for_password() && params.auth_method.contains_password(),
     };
     let keyboard_interactive_enabled = params.keyboard_interactive_enabled();
+    let isolate_session = params.isolate_session_enabled();
     let terminal_encoding = params.terminal_encoding.into();
     let account_expect = params.account_expect.clone();
     let mut pty_config = PtyConfig::default();
@@ -733,26 +725,19 @@ fn resolve_ssh_connection(
         host: params.host,
         port: params.port,
         username: params.username,
-        auth: ssh_auth_from_storage(params.auth_method),
+        auth: sftp_transfer::ssh_auth(params.auth_method),
         timeout: params.connect_timeout.map(Duration::from_secs),
         keepalive_interval: params.keepalive_interval.map(Duration::from_secs),
         keepalive_max: params.keepalive_max,
-        jump_server: params.jump_server.map(|jump| JumpServerConnectConfig {
-            host: jump.host,
-            port: jump.port,
-            username: jump.username,
-            auth: ssh_auth_from_storage(jump.auth_method),
-        }),
-        proxy: params.proxy.map(|proxy| ProxyConnectConfig {
-            proxy_type: match proxy.proxy_type {
-                StorageProxyType::Socks5 => ProxyType::Socks5,
-                StorageProxyType::Http => ProxyType::Http,
-            },
-            host: proxy.host,
-            port: proxy.port,
-            username: proxy.username,
-            password: proxy.password,
-        }),
+        jump_server: params
+            .jump_server
+            .as_ref()
+            .map(sftp_transfer::jump_connect_config),
+        proxy: params
+            .proxy
+            .as_ref()
+            .map(sftp_transfer::proxy_connect_config),
+        proxy_command: params.proxy_command.clone(),
         keyboard_interactive_responder: None,
         host_key_verifier: HostKeyVerifier::default(),
         x11_forwarding: params.x11_forwarding.unwrap_or(false),
@@ -769,13 +754,39 @@ fn resolve_ssh_connection(
             // 运行时注入不写远端文件，默认启用；仅显式存储的禁用值才关闭集成。
             disable_shell_integration: params.disable_shell_integration.unwrap_or(false),
             otp: params.otp,
+            isolate_session,
         },
         credential_prompt_policy,
         keyboard_interactive_enabled,
         init_commands,
         connection_id: update.connection.id,
         connection_name: update.connection.name,
+        credential_revision: update.connection.credential_revision,
     })
+}
+
+/// 由存储连接构造 SSH 终端配置。
+///
+/// 终端页签由 `resolve_ssh_connection` 内部完成同样的解析；首页资源采集等
+/// 不打开终端的场景复用本函数，避免各处重复拼装认证、跳板机与代理参数。
+pub fn ssh_terminal_config_from_connection(
+    connection: &StoredConnection,
+) -> Result<SshTerminalConfig> {
+    let (event_tx, _event_rx) = unbounded_channel();
+    let update = SshConnectionUpdate {
+        connection: connection.clone(),
+        working_dir: None,
+        sync_path_with_terminal: false,
+    };
+    resolve_ssh_connection(update, event_tx).map(|resolved| resolved.config)
+}
+
+/// 本次 SSH 连接是否允许与其他终端标签共享底层 transport。
+///
+/// 普通主机共享连接只是复用认证；堡垒机在连接上记录登录与资产选择，
+/// 共享会让新标签只看到上一次选中的资产，因此由连接设置显式关闭。
+fn shares_ssh_transport(isolate_session: bool) -> bool {
+    !isolate_session
 }
 
 /// 判断某个连接失败是否应触发「keyboard-interactive → 纯密码认证」的降级兜底。
@@ -839,6 +850,37 @@ fn ssh_config_with_runtime_credentials(
         .as_ref()
         .and_then(|jump| password_from_ssh_auth(&jump.auth));
     let target_password = password_from_ssh_auth(&config.ssh_config.auth);
+
+    // 堡垒机直连（BastionDirect）模式下目标认证被跳过，实际认证的是堡垒机会话：
+    // 运行时输入的密码必须同时注入 jump.auth，否则「连接时输入密码」在该模式下
+    // 永远拿到空密码。
+    if let (Some(password), Some(jump)) = (
+        credentials.password.as_deref(),
+        config.ssh_config.jump_server.as_mut(),
+    ) {
+        if jump.bastion_login_username().is_some() {
+            match &mut jump.auth {
+                SshAuth::Password(configured) => {
+                    if configured.is_empty() {
+                        *configured = password.to_string();
+                    }
+                }
+                // 组合认证里的密码因素同样补齐（与目标侧语义一致）。
+                SshAuth::Chain(steps) => {
+                    if let Some(configured) = steps.iter_mut().find_map(|step| match step {
+                        SshAuth::Password(configured) => Some(configured),
+                        _ => None,
+                    }) {
+                        if configured.is_empty() {
+                            *configured = password.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let responder = TerminalMfaResponder::new(event_tx, jump_password, target_password)
         .with_otp(base_config.otp.clone());
     config.ssh_config.keyboard_interactive_responder = keyboard_interactive_enabled
@@ -1325,41 +1367,79 @@ fn with_local_terminal_default_env(env: Vec<(String, String)>) -> Vec<(String, S
     env
 }
 
+/// 远端历史文件之间使用的分隔标记（issue #570：堡垒机等设备的历史文件位置不统一）。
+const REMOTE_HISTORY_SPLIT_MARKER: &str = "__ONETCLI_HISTORY_SPLIT__";
+
 fn build_remote_history_load_command() -> String {
+    // 一次 exec 内依次读取常见历史文件：`$HISTFILE` 优先（ksh/自定义 HISTFILE），
+    // 之后是 bash/zsh/sh/generic 的默认历史文件。每段前面打一个标记，便于分段解析。
     [
         "sh -lc",
         "'",
-        "if [ -f \"$HOME/.bash_history\" ]; then tail -n 512 \"$HOME/.bash_history\" 2>/dev/null || true; fi;",
+        "for f in \"$HISTFILE\" \"$HOME/.bash_history\" \"$HOME/.zsh_history\" \"$HOME/.sh_history\" \"$HOME/.history\"; do",
         "printf \"\\n__ONETCLI_HISTORY_SPLIT__\\n\";",
-        "if [ -f \"$HOME/.zsh_history\" ]; then tail -n 512 \"$HOME/.zsh_history\" 2>/dev/null || true; fi",
+        "if [ -n \"$f\" ] && [ -f \"$f\" ]; then tail -n 512 \"$f\" 2>/dev/null || true; fi;",
+        "done",
         "'",
     ]
     .join(" ")
 }
 
-fn parse_remote_history_output(output: &str) -> Vec<String> {
-    let (bash_history, zsh_history) = output
-        .split_once("\n__ONETCLI_HISTORY_SPLIT__\n")
-        .unwrap_or((output, ""));
+/// 一行是否是 zsh 扩展历史格式（`: <开始时间>:<耗时>;<命令>`）。
+fn is_zsh_extended_history_line(line: &str) -> bool {
+    let Some((prefix, _)) = line.split_once(';') else {
+        return false;
+    };
+    let Some(rest) = prefix.strip_prefix(':') else {
+        return false;
+    };
+    rest.chars()
+        .all(|ch| ch.is_ascii_digit() || ch == ':' || ch == ' ')
+}
 
-    let mut commands = parse_shell_history(bash_history, ShellHistoryFormat::Bash);
-    commands.extend(parse_shell_history(zsh_history, ShellHistoryFormat::Zsh));
+/// 解析一段历史文件内容：逐行自动识别 zsh 扩展格式，其余按普通命令行处理。
+fn parse_remote_history_section(section: &str) -> Vec<String> {
+    section
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            // bash 的 `#<epoch>` 时间戳行不是命令，不能被当成历史导入。
+            if bash_history_epoch_marker(line).is_some() {
+                return None;
+            }
+            if is_zsh_extended_history_line(line) {
+                let (_, command) = line.split_once(';')?;
+                normalize_history_command(command)
+            } else {
+                normalize_history_command(line)
+            }
+        })
+        .collect()
+}
+
+fn parse_remote_history_output(output: &str) -> Vec<String> {
+    // 输出形如 `\n<marker>\n<file0>\n<marker>\n<file1>…`；第一段是命令自身的噪音，忽略。
+    let mut commands = Vec::new();
+    for section in output.split(REMOTE_HISTORY_SPLIT_MARKER).skip(1) {
+        let section = section.trim_start_matches(['\r', '\n']);
+        if section.trim().is_empty() {
+            continue;
+        }
+        commands.extend(parse_remote_history_section(section));
+    }
+    if commands.is_empty() {
+        // 兼容没有标记的旧输出（例如某些设备把命令回显混进 stdout）。
+        commands = parse_shell_history(output, ShellHistoryFormat::Bash);
+    }
     commands
 }
 
-/// 连接建立后是否允许读取远端 shell 历史。
-///
-/// 历史读取会在同一个 SSH transport 上额外开一个 exec channel 执行
-/// `sh -lc 'tail -n 512 ...'`。这条副作用独立于 shell integration 探测，所以
-/// 必须自己看用户的「禁用 Shell 集成」开关：受限设备（交换机、防火墙）只接受
-/// 单个裸交互 shell，额外 exec 会被当成非法命令回显并断开连接
-/// （issue #532：锐捷 S6250 经跳板机连接后未输入就连续报 `% Unknown command`）。
-fn remote_shell_history_allowed(disable_shell_integration: bool) -> bool {
-    !disable_shell_integration
-}
-
-async fn load_ssh_history(manager: Arc<SshSessionManager>) -> anyhow::Result<Vec<String>> {
-    let mut channel = manager.open_channel().await?;
+/// 从已经启动交互 Shell 的 SSH 连接读取远端历史。
+async fn load_ssh_history(
+    client: Arc<tokio::sync::Mutex<RusshClient>>,
+) -> anyhow::Result<Vec<String>> {
+    // 使用已启动交互式 Shell 的连接，以免管理器重连后历史读取抢占新连接的首个会话。
+    let mut channel = client.lock().await.open_channel().await?;
     let command = build_remote_history_load_command();
     channel.exec(&command).await?;
 
@@ -1441,6 +1521,13 @@ pub struct Terminal {
     ssh_base_config: Option<SshTerminalConfig>,
     /// SSH 会话管理器（同一 SSH tab 共享底层连接）
     ssh_session_manager: Option<Arc<SshSessionManager>>,
+    /// 应用级共享租约（经 `SshSessionService` 获取）。
+    ///
+    /// `None` 表示当前 manager 是本地回退（不进 registry 记账），
+    /// 断开语义见 `take_ssh_session_manager`。
+    ssh_session_lease: Option<ssh::SshSessionLease>,
+    /// 仓库凭据修订号快照（来自最近一次 resolve），用于派生共享租约身份。
+    ssh_credential_revision: Option<i64>,
     /// 当前连接的临时凭据策略。
     ssh_credential_prompt_policy: SshCredentialPromptPolicy,
     /// 等待用户输入的临时 SSH 用户名/密码。
@@ -1496,6 +1583,27 @@ pub struct Terminal {
     scrollback_lines: usize,
     /// 逐行到达时间；只用于左边距的时间戳展示，不进网格。
     line_timeline: SharedLineTimeline,
+    /// tmux 控制通道与当前交互 PTY 的发现状态。
+    tmux: TmuxRuntime,
+}
+
+#[derive(Default)]
+struct TmuxRuntime {
+    interactive_tty: Option<String>,
+    probe_in_flight: bool,
+    probe_last_started: Option<std::time::Instant>,
+    state: Option<TmuxSessionState>,
+    controller: Option<TmuxControllerHandle>,
+    integration_enabled: bool,
+    socket: Option<String>,
+    config_generation: u64,
+    reconnect_attempt: u8,
+    reconnect_scheduled: bool,
+}
+
+fn tmux_reconnect_delay(attempt: u8) -> Duration {
+    let exponent = u32::from(attempt.min(6));
+    Duration::from_millis(500u64.saturating_mul(1u64 << exponent)).min(Duration::from_secs(30))
 }
 
 #[derive(Clone)]
@@ -1627,7 +1735,13 @@ impl TerminalScrollProxy {
     /// screen. This ignores the user's viewport scroll offset and always tails
     /// the live terminal buffer.
     pub fn recent_text(&self, max_lines: usize) -> TerminalTextSnapshot {
-        recent_text_from_term(&self.term, max_lines)
+        recent_text_from_term(&self.term.lock(), max_lines)
+    }
+
+    /// UI 辅助检测不能等待解析线程；锁忙时保留原状态，等待下一次 Wakeup。
+    pub fn try_recent_text(&self, max_lines: usize) -> Option<TerminalTextSnapshot> {
+        let term = self.term.try_lock_unfair()?;
+        Some(recent_text_from_term(&term, max_lines))
     }
 
     pub fn scroll_display_delta(&self, delta: i32) {
@@ -1668,10 +1782,9 @@ fn visible_text_from_term(term: &Arc<FairMutex<Term<GpuiEventProxy>>>) -> String
 }
 
 fn recent_text_from_term(
-    term: &Arc<FairMutex<Term<GpuiEventProxy>>>,
+    term: &Term<GpuiEventProxy>,
     max_lines: usize,
 ) -> TerminalTextSnapshot {
-    let term = term.lock();
     let grid = term.grid();
     let history_size = term.history_size();
     let screen_lines = term.screen_lines();
@@ -1939,6 +2052,8 @@ impl Terminal {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -1965,6 +2080,7 @@ impl Terminal {
             connection_kind: TerminalConnectionKind::Local,
             local_restart: None,
             scrollback_lines,
+            tmux: TmuxRuntime::default(),
         }
     }
 
@@ -2062,6 +2178,8 @@ impl Terminal {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -2091,6 +2209,7 @@ impl Terminal {
                 event_proxy: event_proxy.clone(),
             }),
             scrollback_lines,
+            tmux: TmuxRuntime::default(),
         };
 
         let generation = terminal.next_connection_generation();
@@ -2396,6 +2515,8 @@ impl Terminal {
             ssh_config: Some(base_config.clone()),
             ssh_base_config: Some(base_config.clone()),
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: resolved.credential_revision,
             ssh_credential_prompt_policy: resolved.credential_prompt_policy,
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: resolved.keyboard_interactive_enabled,
@@ -2422,6 +2543,7 @@ impl Terminal {
             connection_kind: TerminalConnectionKind::Ssh,
             local_restart: None,
             scrollback_lines,
+            tmux: TmuxRuntime::default(),
         };
 
         if terminal.ssh_credential_prompt_policy.requires_credentials() {
@@ -2533,6 +2655,8 @@ impl Terminal {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -2559,6 +2683,7 @@ impl Terminal {
             connection_kind: TerminalConnectionKind::Serial,
             local_restart: None,
             scrollback_lines,
+            tmux: TmuxRuntime::default(),
         }
     }
 
@@ -2656,6 +2781,8 @@ impl Terminal {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -2688,6 +2815,7 @@ impl Terminal {
             connection_kind: TerminalConnectionKind::Telnet,
             local_restart: None,
             scrollback_lines,
+            tmux: TmuxRuntime::default(),
         }
     }
 
@@ -2803,6 +2931,8 @@ impl Terminal {
                 ssh_config: None,
                 ssh_base_config: None,
                 ssh_session_manager: None,
+                ssh_session_lease: None,
+                ssh_credential_revision: None,
                 ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
                 ssh_credential_request: None,
                 ssh_keyboard_interactive_enabled: false,
@@ -2831,12 +2961,76 @@ impl Terminal {
                 connection_kind,
                 local_restart: None,
                 scrollback_lines,
+                tmux: TmuxRuntime::default(),
             },
             PendingPlaybackEventLoop {
                 event_rx,
                 wakeup_pending,
             },
         )
+    }
+
+    /// 取走当前 SSH 会话管理器并按持有方式收尾。
+    ///
+    /// - 本地 manager（未进 registry）：异步 disconnect，保持旧行为；
+    /// - 共享租约：只 release 本次租约，registry 的空闲回收（60s）接管，
+    ///   绝不 disconnect 其他标签页可能仍在共享的传输。
+    fn take_ssh_session_manager(&mut self, cx: &mut Context<Self>) {
+        let lease = self.ssh_session_lease.take();
+        let Some(session_manager) = self.ssh_session_manager.take() else {
+            return;
+        };
+        match lease {
+            Some(lease) => lease.release(),
+            None => {
+                cx.spawn(async move |_, _| {
+                    let _ = session_manager.disconnect().await;
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// 获取装配层注入的应用级 SSH 会话服务；未注入时返回 `None`（本地回退）。
+    fn ssh_session_service(cx: &App) -> Option<ssh::SshSessionService> {
+        cx.try_global::<GlobalSshSessionServiceHandle>()
+            .map(|handle| handle.service.clone())
+    }
+
+    /// 派生共享租约身份：连接 id、凭据修订号、传输配置三者齐备才可能成功。
+    ///
+    /// 身份派生是纯函数（无 I/O）；失败仅意味着本次回退本地 manager。
+    fn derive_shared_session_identity(
+        &self,
+        config: &SshTerminalConfig,
+    ) -> Option<crate::ssh_session_identity::PersistedSshSessionIdentity> {
+        let connection_id = self.connection_id?;
+        let revision = self.ssh_credential_revision?;
+        crate::ssh_session_identity::PersistedSshSessionIdentity::derive_from_metadata(
+            connection_id,
+            revision,
+            &config.ssh_config,
+        )
+        .ok()
+    }
+
+    /// 用户主动断开或重连时淘汰共享 transport 槽位。
+    ///
+    /// 仅 release 租约会让 registry 在空闲回收前继续复用旧 manager。普通
+    /// shell 无感，但堡垒机代理 shell 会保留上一次登录/资产选择状态，重连
+    /// 后可能直接回到旧菜单（issue #592）。其他页签持有的 lease 不受影响。
+    fn retire_shared_session_slot(&self, config: &SshTerminalConfig, cx: &App) {
+        // 隔离会话不在 registry 里登记，无需（也不应）碰共享槽位。
+        if !shares_ssh_transport(config.isolate_session) {
+            return;
+        }
+        let Some(service) = Self::ssh_session_service(cx) else {
+            return;
+        };
+        let Some(identity) = self.derive_shared_session_identity(config) else {
+            return;
+        };
+        let _ = service.retire(identity.connection_key());
     }
 
     fn history_repository(cx: &mut Context<Self>) -> Option<Arc<TerminalCommandHistoryRepository>> {
@@ -2936,14 +3130,32 @@ impl Terminal {
         .detach();
     }
 
-    fn spawn_ssh_history_loader(manager: Arc<SshSessionManager>, cx: &mut Context<Self>) {
-        let task = Tokio::spawn(cx, async move { load_ssh_history(manager).await });
+    fn spawn_ssh_history_loader(
+        client: Arc<tokio::sync::Mutex<RusshClient>>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let task = Tokio::spawn(cx, load_ssh_history(client));
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let Ok(Ok(history)) = task.await else {
-                return;
+            let history = match task.await {
+                Ok(Ok(history)) => history,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "failed to load ssh shell history");
+                    Vec::new()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "ssh shell history task failed");
+                    Vec::new()
+                }
             };
             let _ = this.update(cx, |terminal, cx| {
+                if !terminal.is_current_connection_generation(generation) {
+                    return;
+                }
+                if history.is_empty() {
+                    cx.emit(TerminalModelEvent::ShellHistoryUnavailable);
+                }
                 terminal.set_persisted_history(history, cx);
             });
         })
@@ -3079,6 +3291,12 @@ impl Terminal {
             let _ = entity.update(cx, |this, cx| {
                 if !this.is_current_connection_generation(generation) {
                     return;
+                }
+                // 服务端主动断开后也要释放当前租约并淘汰共享 transport 槽位。
+                // 否则按 Enter 重连可能再次拿到已失效的 manager（issue #704）。
+                this.take_ssh_session_manager(cx);
+                if let Some(config) = this.ssh_base_config.clone() {
+                    this.retire_shared_session_slot(&config, cx);
                 }
                 this.connection_state = ConnectionState::Disconnected { error };
                 this.backend = None;
@@ -3223,21 +3441,74 @@ impl Terminal {
             return false;
         };
 
-        let session_manager = Arc::new(SshSessionManager::new(config.ssh_config.clone()));
-        let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<Option<String>>();
-        Self::spawn_ssh_disconnect_handler(disconnect_rx, generation, cx);
-
-        // `spawn_ssh_connect` 会拿走 `config`，门禁必须在移动之前先算好。
-        let load_remote_history = remote_shell_history_allowed(config.disable_shell_integration);
+        // 共享租约身份派生：需要连接 id + 凭据修订号 + 传输配置三者齐备；
+        // 任一缺失（临时连接、旧数据、非装配环境）都回退到本地 manager，
+        // 行为与改造前完全一致。
+        // 隔离会话（堡垒机等把资产绑定记在连接上的设备）连共享服务都不查，
+        // 每个标签各自建连（issue #717）。
+        let service =
+            Self::ssh_session_service(cx).filter(|_| shares_ssh_transport(config.isolate_session));
+        let shared_identity = service
+            .as_ref()
+            .and_then(|_| self.derive_shared_session_identity(&config));
 
         self.ssh_config = Some(config.clone());
-        self.ssh_session_manager = Some(session_manager.clone());
         self.ssh_mfa_responder = Some(responder);
         let credential_request_cleared = self.ssh_credential_request.take().is_some();
 
+        if let (Some(service), Some(identity)) = (service, shared_identity) {
+            // 共享路径：连接任务等共享租约到位后再启动，保证首个连接就走
+            // registry 的共享传输（本地路径先起跑再换 manager 无法真正共享）。
+            Self::spawn_shared_lease_then_connect(
+                service,
+                identity,
+                config,
+                event_tx,
+                event_proxy,
+                zmodem_responder,
+                generation,
+                cx,
+            );
+        } else {
+            let session_manager = Arc::new(SshSessionManager::new(config.ssh_config.clone()));
+            self.launch_ssh_connect(
+                session_manager,
+                None,
+                config,
+                event_tx,
+                event_proxy,
+                zmodem_responder,
+                generation,
+                cx,
+            );
+        }
+
+        if credential_request_cleared {
+            cx.emit(TerminalModelEvent::SshCredentialChanged);
+        }
+        cx.emit(TerminalModelEvent::Wakeup);
+        true
+    }
+
+    /// 用给定 manager 启动 SSH 连接任务（同步路径与共享租约路径共用）。
+    fn launch_ssh_connect(
+        &mut self,
+        session_manager: Arc<SshSessionManager>,
+        lease: Option<ssh::SshSessionLease>,
+        config: SshTerminalConfig,
+        event_tx: UnboundedSender<TerminalEvent>,
+        event_proxy: GpuiEventProxy,
+        zmodem_responder: ZmodemResponder,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        Self::spawn_ssh_disconnect_handler(disconnect_rx, generation, cx);
+        self.ssh_session_manager = Some(session_manager.clone());
+        self.ssh_session_lease = lease;
         Self::spawn_ssh_connect(
             SshConnectTask {
-                session_manager: session_manager.clone(),
+                session_manager,
                 config,
                 term: self.term.clone(),
                 event_proxy,
@@ -3251,15 +3522,69 @@ impl Terminal {
             },
             cx,
         );
-        if load_remote_history {
-            Self::spawn_ssh_history_loader(session_manager, cx);
+    }
+
+    /// 异步获取共享租约，到位后（generation 仍有效）再启动连接任务。
+    ///
+    /// acquire 失败或 generation 过期时回退本地 manager / 放弃启动，
+    /// 行为与未装配共享服务时一致。
+    fn spawn_shared_lease_then_connect(
+        service: ssh::SshSessionService,
+        identity: crate::ssh_session_identity::PersistedSshSessionIdentity,
+        config: SshTerminalConfig,
+        event_tx: UnboundedSender<TerminalEvent>,
+        event_proxy: GpuiEventProxy,
+        zmodem_responder: ZmodemResponder,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        /// 租约获取结果：共享租约或本地回退。
+        enum ManagerSource {
+            Shared(ssh::SshSessionLease),
+            Local,
         }
 
-        if credential_request_cleared {
-            cx.emit(TerminalModelEvent::SshCredentialChanged);
-        }
-        cx.emit(TerminalModelEvent::Wakeup);
-        true
+        let key = identity.connection_key().clone();
+        let acquire_connect_config = config.ssh_config.clone();
+        cx.spawn(async move |this, cx| {
+            // acquire 内部会 tokio::spawn（reaper/创建飞行），必须在 Tokio runtime
+            // 上下文里调用；GPUI executor 上没有 reactor，直接 await 会 panic。
+            let acquire_task = Tokio::spawn(cx, async move {
+                service.acquire(&key, acquire_connect_config).await
+            });
+            let source = match acquire_task.await {
+                Ok(Ok(lease)) => ManagerSource::Shared(lease),
+                Ok(Err(_)) | Err(_) => ManagerSource::Local, // acquire 失败：本地 manager 兜底
+            };
+            let _ = this.update(cx, |terminal, cx| {
+                if !terminal.is_current_connection_generation(generation) {
+                    // 过期：不启动连接任务；共享租约随 drop 释放。
+                    return;
+                }
+                let (session_manager, lease) = match source {
+                    ManagerSource::Shared(lease) => {
+                        let manager = Arc::new(lease.manager().clone());
+                        (manager, Some(lease))
+                    }
+                    ManagerSource::Local => (
+                        Arc::new(SshSessionManager::new(config.ssh_config.clone())),
+                        None,
+                    ),
+                };
+                terminal.launch_ssh_connect(
+                    session_manager,
+                    lease,
+                    config,
+                    event_tx,
+                    event_proxy,
+                    zmodem_responder,
+                    generation,
+                    cx,
+                );
+                cx.emit(TerminalModelEvent::Wakeup);
+            });
+        })
+        .detach();
     }
 
     /// keyboard-interactive 的生效开关。
@@ -3318,13 +3643,8 @@ impl Terminal {
         if let Some(backend) = self.backend.take() {
             backend.shutdown();
         }
-        if let Some(session_manager) = self.ssh_session_manager.take() {
-            cx.spawn(async move |_, _| {
-                let _ = session_manager.disconnect().await;
-            })
-            .detach();
-        }
-        self.prepare_surface_for_reconnect();
+        self.take_ssh_session_manager(cx);
+        self.prepare_surface_for_reconnect(false);
         self.connection_state = ConnectionState::Connecting;
         self.set_connection_active(false, cx);
 
@@ -3347,7 +3667,7 @@ impl Terminal {
         }
 
         match result {
-            Ok(Ok(backend)) => {
+            Ok(Ok(mut backend)) => {
                 if !should_install_connected_backend(&self.connection_state) {
                     // worker 已在 backend 安装前上报断开：不得把状态覆盖回 Connected。
                     backend.shutdown();
@@ -3377,7 +3697,11 @@ impl Terminal {
                     pixel_width: 0,
                     pixel_height: 0,
                 });
+                let history_client = backend.take_history_client();
                 self.backend = Some(Box::new(backend));
+                if let Some(client) = history_client {
+                    Self::spawn_ssh_history_loader(client, generation, cx);
+                }
             }
             Ok(Err(e)) => {
                 if let Some(responder) = &self.ssh_mfa_responder {
@@ -3662,6 +3986,24 @@ impl Terminal {
         }
     }
 
+    /// 记录一条用户键入、且已确认被远端回显的命令（issue #570）。
+    ///
+    /// 没有 shell 集成的设备（堡垒机、交换机的 `>` 提示符）不会发 OSC 133，
+    /// `record_successful_history_entry` 永远不会被触发；键入回显是唯一可靠的
+    /// 「这行确实作为命令提交了」的信号。
+    pub fn record_typed_history_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        let (Some(repo), Some(scope)) = (&self.history_repository, &self.history_scope) else {
+            return;
+        };
+        match repo.record_typed_command(scope, command) {
+            Ok(Some(_)) => cx.emit(TerminalModelEvent::CommandHistoryChanged),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "failed to record typed command history");
+            }
+        }
+    }
+
     fn set_persisted_history(&mut self, history: Vec<String>, cx: &mut Context<Self>) {
         let history = history
             .into_iter()
@@ -3676,6 +4018,20 @@ impl Terminal {
         if self.persisted_history != history {
             self.persisted_history = history;
             cx.emit(TerminalModelEvent::Wakeup);
+        }
+        // issue #570：把从 shell 历史文件读到的命令补进命令历史库。
+        // 否则堡垒机这类没有 shell 集成（拿不到 OSC 133）的会话，
+        // 历史面板永远是空的——即使远端 .bash_history 里明明有记录。
+        if let (Some(repo), Some(scope)) = (&self.history_repository, &self.history_scope) {
+            match repo.import_shell_history(scope, &self.persisted_history) {
+                Ok(inserted) if inserted > 0 => {
+                    cx.emit(TerminalModelEvent::CommandHistoryChanged);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "failed to import terminal shell history");
+                }
+            }
         }
     }
 
@@ -3735,6 +4091,7 @@ impl Terminal {
             TerminalEvent::CommandStart => {
                 self.command_record_gate.command_started();
                 cx.emit(TerminalModelEvent::CommandStart);
+                self.maybe_start_tmux_probe(cx);
             }
             TerminalEvent::TitleChanged(title) => {
                 self.title = title.clone();
@@ -3742,6 +4099,9 @@ impl Terminal {
             }
             TerminalEvent::Bell => {
                 cx.emit(TerminalModelEvent::Bell);
+            }
+            TerminalEvent::Notification(notification) => {
+                cx.emit(TerminalModelEvent::Notification(notification));
             }
             TerminalEvent::ChildExit(code) => {
                 self.child_exited = Some(code);
@@ -3779,10 +4139,248 @@ impl Terminal {
                 let accepted = self.command_record_gate.command_recorded(command);
                 self.accept_recorded_command(accepted, cx);
             }
+            TerminalEvent::NavopTty(tty) => {
+                tracing::debug!(%tty, "captured interactive terminal tty for tmux discovery");
+                self.tmux.interactive_tty = Some(tty);
+            }
+            TerminalEvent::TmuxControllerReady {
+                controller,
+                generation,
+            } => {
+                if generation != self.tmux.config_generation {
+                    controller.shutdown();
+                    return;
+                }
+                tracing::debug!("tmux controller is ready");
+                self.tmux.controller = Some(controller);
+            }
+            TerminalEvent::TmuxAttached { state, generation } => {
+                if generation != self.tmux.config_generation {
+                    return;
+                }
+                tracing::debug!(
+                    session_id = %state.session_id,
+                    windows = state.windows.len(),
+                    panes = state.panes.len(),
+                    "tmux state updated"
+                );
+                self.tmux.state = Some(state.clone());
+                self.tmux.probe_in_flight = false;
+                cx.emit(TerminalModelEvent::TmuxChanged(Some(state)));
+            }
+            TerminalEvent::TmuxChanged { state, generation } => {
+                if generation != self.tmux.config_generation {
+                    return;
+                }
+                tracing::debug!(
+                    session_id = %state.session_id,
+                    windows = state.windows.len(),
+                    panes = state.panes.len(),
+                    "tmux state updated"
+                );
+                self.tmux.state = Some(state.clone());
+                self.tmux.probe_in_flight = false;
+                self.tmux.reconnect_attempt = 0;
+                cx.emit(TerminalModelEvent::TmuxChanged(Some(state)));
+            }
+            TerminalEvent::TmuxDetached { reason, generation } => {
+                if generation != self.tmux.config_generation {
+                    return;
+                }
+                tracing::debug!(%reason, "tmux control channel detached");
+                self.tmux.state = None;
+                self.tmux.controller = None;
+                self.tmux.probe_in_flight = false;
+                cx.emit(TerminalModelEvent::TmuxChanged(None));
+                if reason != "interactive tmux client detached" {
+                    self.schedule_tmux_reconnect(cx);
+                }
+            }
+            TerminalEvent::TmuxProbeFinished { generation } => {
+                if generation != self.tmux.config_generation {
+                    return;
+                }
+                self.tmux.probe_in_flight = false;
+            }
         }
     }
 
+    fn maybe_start_tmux_probe(&mut self, cx: &mut Context<Self>) {
+        if !self.tmux.integration_enabled
+            || self.session_mode != TerminalSessionMode::Live
+            || self.tmux.probe_in_flight
+            || self.tmux.controller.is_some()
+            || self.tmux.interactive_tty.is_none()
+            || self
+                .tmux
+                .probe_last_started
+                .is_some_and(|started| started.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        if self.connection_kind == TerminalConnectionKind::Ssh
+            && self
+                .ssh_config
+                .as_ref()
+                .is_none_or(|config| config.disable_shell_integration)
+        {
+            return;
+        }
+        let Some(target) = (match self.connection_kind {
+            TerminalConnectionKind::Local => Some(TmuxTarget::Local),
+            TerminalConnectionKind::Ssh => self.ssh_session_manager.clone().map(TmuxTarget::Ssh),
+            TerminalConnectionKind::Serial | TerminalConnectionKind::Telnet => None,
+        }) else {
+            return;
+        };
+        let Some(tty) = self.tmux.interactive_tty.clone() else {
+            return;
+        };
+        let socket = self.tmux.socket.clone();
+        let generation = self.tmux.config_generation;
+        let Some(event_tx) = self.event_tx.clone() else {
+            return;
+        };
+        self.tmux.probe_in_flight = true;
+        self.tmux.probe_last_started = Some(std::time::Instant::now());
+        tracing::debug!(
+            kind = ?self.connection_kind,
+            tty = %tty,
+            "starting tmux client discovery"
+        );
+        Tokio::spawn(cx, async move {
+            let mut discovered = None;
+            for delay in [
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_millis(750),
+            ] {
+                tokio::time::sleep(delay).await;
+                match discover_tmux_client(&target, &tty, socket.as_deref()).await {
+                    Ok(Some(found)) => {
+                        tracing::debug!(
+                            session_id = %found.session_id,
+                            version = ?found.version,
+                            "tmux client discovered"
+                        );
+                        discovered = Some(found);
+                        break;
+                    }
+                    Ok(None) => {
+                        tracing::debug!("no tmux client matched the interactive tty");
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "tmux client discovery failed");
+                    }
+                }
+            }
+            let Some(discovered) = discovered else {
+                let _ = event_tx.send(TerminalEvent::TmuxProbeFinished { generation });
+                return;
+            };
+            let transport =
+                match open_control_transport(&target, &discovered.session_id, socket.as_deref())
+                    .await
+                {
+                    Ok(transport) => transport,
+                    Err(error) => {
+                        tracing::debug!(%error, "tmux control channel attach failed");
+                        let _ = event_tx.send(TerminalEvent::TmuxProbeFinished { generation });
+                        return;
+                    }
+                };
+            let (control_tx, mut control_rx) = unbounded_channel::<TmuxControlEvent>();
+            let controller = spawn_tmux_control(
+                transport,
+                discovered.version,
+                discovered.session_id,
+                tty,
+                control_tx,
+            );
+            let _ = event_tx.send(TerminalEvent::TmuxControllerReady {
+                controller,
+                generation,
+            });
+            while let Some(event) = control_rx.recv().await {
+                let event = match event {
+                    TmuxControlEvent::Attached(state) => {
+                        TerminalEvent::TmuxAttached { state, generation }
+                    }
+                    TmuxControlEvent::Changed(state) => {
+                        TerminalEvent::TmuxChanged { state, generation }
+                    }
+                    TmuxControlEvent::Detached { reason } => {
+                        TerminalEvent::TmuxDetached { reason, generation }
+                    }
+                };
+                if event_tx.send(event).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_tmux_reconnect(&mut self, cx: &mut Context<Self>) {
+        if !self.tmux.integration_enabled
+            || self.session_mode != TerminalSessionMode::Live
+            || self.tmux.reconnect_scheduled
+            || self.tmux.interactive_tty.is_none()
+        {
+            return;
+        }
+        self.tmux.reconnect_attempt = self.tmux.reconnect_attempt.saturating_add(1);
+        let delay = tmux_reconnect_delay(self.tmux.reconnect_attempt);
+        self.tmux.reconnect_scheduled = true;
+        self.tmux.probe_last_started = None;
+        tracing::debug!(
+            attempt = self.tmux.reconnect_attempt,
+            delay_ms = delay.as_millis(),
+            "scheduling tmux control reconnect"
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |terminal, cx| {
+                terminal.tmux.reconnect_scheduled = false;
+                terminal.maybe_start_tmux_probe(cx);
+            });
+        })
+        .detach();
+    }
+
     // ========== 公共 API ==========
+
+    /// 应用 tmux 集成配置；配置变化会关闭旧控制通道并按新配置重新探测。
+    pub fn configure_tmux_integration(
+        &mut self,
+        enabled: bool,
+        socket: String,
+        cx: &mut Context<Self>,
+    ) {
+        let socket = Some(socket.trim().to_string()).filter(|socket| !socket.is_empty());
+        if self.tmux.integration_enabled == enabled && self.tmux.socket == socket {
+            return;
+        }
+
+        let had_runtime_state = self.tmux.state.is_some();
+        if let Some(controller) = self.tmux.controller.take() {
+            controller.shutdown();
+        }
+        self.tmux.config_generation = self.tmux.config_generation.saturating_add(1);
+        self.tmux.integration_enabled = enabled;
+        self.tmux.socket = socket;
+        self.tmux.state = None;
+        self.tmux.probe_in_flight = false;
+        self.tmux.probe_last_started = None;
+        self.tmux.reconnect_attempt = 0;
+        self.tmux.reconnect_scheduled = false;
+        if had_runtime_state {
+            cx.emit(TerminalModelEvent::TmuxChanged(None));
+        }
+        if enabled {
+            self.maybe_start_tmux_probe(cx);
+        }
+    }
 
     /// 获取 Term 的共享引用
     pub fn term(&self) -> &Arc<FairMutex<Term<GpuiEventProxy>>> {
@@ -3820,8 +4418,20 @@ impl Terminal {
         self.connection_id
     }
 
-    /// 获取当前工作目录（由 OSC 7 更新，仅 SSH 终端）
+    /// 获取当前工作目录。
+    ///
+    /// tmux attached 时优先使用 active pane 的 `pane_current_path`；普通终端
+    /// 仍使用 OSC 7。
     pub fn current_working_dir(&self) -> Option<&str> {
+        if let Some(cwd) = self
+            .tmux
+            .state
+            .as_ref()
+            .filter(|state| state.attached)
+            .and_then(TmuxSessionState::active_cwd)
+        {
+            return Some(cwd);
+        }
         self.reported_working_dir
             .as_ref()
             .map(|reported| reported.path.as_str())
@@ -3833,6 +4443,29 @@ impl Terminal {
     /// 需要主机信息的下游（如侧边栏文件面板）应使用本方法。
     pub fn reported_working_dir(&self) -> Option<&crate::osc::ReportedWorkingDir> {
         self.reported_working_dir.as_ref()
+    }
+
+    pub fn tmux_session(&self) -> Option<&TmuxSessionState> {
+        self.tmux.state.as_ref()
+    }
+
+    pub fn tmux_controller(&self) -> Option<&TmuxControllerHandle> {
+        self.tmux.controller.as_ref()
+    }
+
+    /// tmux active pane 的路径，附带现有 OSC 7 已知的 host 信息。
+    pub fn tmux_reported_working_dir(&self) -> Option<crate::osc::ReportedWorkingDir> {
+        let path = self
+            .tmux
+            .state
+            .as_ref()
+            .filter(|state| state.attached)
+            .and_then(TmuxSessionState::active_cwd)?;
+        let host = self
+            .reported_working_dir
+            .as_ref()
+            .and_then(|reported| reported.host.as_deref());
+        Some(crate::osc::ReportedWorkingDir::new(host, path.to_string()))
     }
 
     pub fn rows(&self) -> usize {
@@ -3913,7 +4546,20 @@ impl Terminal {
     }
 
     pub fn ssh_session_manager(&self) -> Option<&Arc<SshSessionManager>> {
+        // 侧栏拿到管理器后可能立即启动 SSH 子系统。等交互式 Shell 建立后再提供管理器，
+        // 让登录消息先发给交互通道。
+        if matches!(self.connection_state, ConnectionState::Connecting) {
+            return None;
+        }
         self.ssh_session_manager.as_ref()
+    }
+
+    /// 返回当前终端自身已完成 X11 请求的结果。
+    /// 后端安装前不得回退共享 transport 状态，否则其他标签页会被误报为成功。
+    pub fn x11_status(&self) -> Option<ssh::X11ForwardingStatus> {
+        self.backend
+            .as_ref()
+            .and_then(|backend| backend.x11_status())
     }
 
     pub fn apply_ssh_connection_update(&mut self, update: SshConnectionUpdate) -> Result<()> {
@@ -3960,6 +4606,7 @@ impl Terminal {
         }
         self.connection_id = resolved.connection_id;
         self.connection_name = Some(resolved.connection_name);
+        self.ssh_credential_revision = resolved.credential_revision;
         self.init_commands = resolved.init_commands;
         self.history_scope = resolved.connection_id.map(TerminalHistoryScope::ssh);
         Ok(())
@@ -4510,6 +5157,22 @@ impl Terminal {
         }
     }
 
+    /// 读取当前终端最近 `max_lines` 行纯文本（用于退出时轻量快照）。
+    ///
+    /// 已锁定或只读终端返回 `None`。处于 `alt_screen`（如 codex / htop / vim）时
+    /// 同样捕获当前可见屏的纯文本，因为落盘的是纯文本而非原始控制序列，重启回放不会花屏。
+    pub fn snapshot_recent_plain_text(&self, max_lines: usize) -> Option<String> {
+        if self.is_read_only() || self.is_locked() || max_lines == 0 {
+            return None;
+        }
+        let snapshot = recent_text_from_term(&self.term.lock(), max_lines);
+        let trimmed = snapshot.text.trim_end_matches('\n');
+        if trimmed.trim().is_empty() {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
     /// 向终端网格注入一段模型侧合成文本（连接状态提示、内联凭据回显等）。
     ///
     /// 只应在 PTY 不再产出内容的场景使用（断开、等待凭据/MFA），否则注入
@@ -4518,6 +5181,40 @@ impl Terminal {
         if self.inject_system_text(text) {
             cx.emit(TerminalModelEvent::Wakeup);
         }
+    }
+
+    /// 将重启前保存的纯文本快照预写入终端缓冲，并在末尾附加分隔线。
+    ///
+    /// 写入后额外推进一个屏幕高度的换行再将光标归位到可见屏首行（`\x1b[H`）：
+    /// 这样整段快照和分隔线会完整落入 scrollback 回滚区，即使 Windows ConPTY
+    /// 启动时发送 `\x1b[2J\x1b[H` 清空可见屏，也不会抹掉末尾历史和分隔提示；
+    /// 同时 SSH/本地 shell 的新输出直接从可见屏首行紧接在分隔线下方，无多余空行。
+    pub fn restore_session_snapshot(&self, snapshot: &str, cx: &mut Context<Self>) {
+        if self.restore_session_snapshot_text(snapshot) {
+            cx.emit(TerminalModelEvent::Wakeup);
+        }
+    }
+
+    fn restore_session_snapshot_text(&self, snapshot: &str) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        let trimmed = snapshot.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return false;
+        }
+        let screen_lines = self.term.lock().screen_lines().max(1);
+        let mut payload = String::with_capacity(trimmed.len() + 128 + screen_lines * 2);
+        for line in trimmed.split('\n') {
+            payload.push_str(line.trim_end_matches('\r'));
+            payload.push_str("\r\n");
+        }
+        payload.push_str("\x1b[2m─── 以上为上次会话内容 ───\x1b[0m");
+        for _ in 0..screen_lines {
+            payload.push_str("\r\n");
+        }
+        payload.push_str("\x1b[H");
+        self.inject_system_text(&payload)
     }
 
     fn inject_system_text(&self, text: &str) -> bool {
@@ -4665,7 +5362,7 @@ impl Terminal {
             if let Some(backend) = self.backend.take() {
                 backend.shutdown();
             }
-            self.prepare_surface_for_reconnect();
+            self.prepare_surface_for_reconnect(true);
 
             let generation = self.next_connection_generation();
             self.record_connection_generation_marker(generation);
@@ -4680,12 +5377,8 @@ impl Terminal {
             self.ssh_credential_request = None;
             self.ssh_config = Some(base_config.clone());
 
-            if let Some(session_manager) = self.ssh_session_manager.take() {
-                cx.spawn(async move |_, _| {
-                    let _ = session_manager.disconnect().await;
-                })
-                .detach();
-            }
+            self.take_ssh_session_manager(cx);
+            self.retire_shared_session_slot(&base_config, cx);
 
             if self.ssh_credential_prompt_policy.requires_credentials() {
                 self.queue_ssh_credential_request(generation, cx);
@@ -4712,7 +5405,7 @@ impl Terminal {
             if let Some(backend) = self.backend.take() {
                 backend.shutdown();
             }
-            self.prepare_surface_for_reconnect();
+            self.prepare_surface_for_reconnect(false);
             let generation = self.next_connection_generation();
             self.record_connection_generation_marker(generation);
             let recording_tap = self.recording_tap();
@@ -4739,7 +5432,7 @@ impl Terminal {
             if let Some(backend) = self.backend.take() {
                 backend.shutdown();
             }
-            self.prepare_surface_for_reconnect();
+            self.prepare_surface_for_reconnect(false);
             let generation = self.next_connection_generation();
             self.record_connection_generation_marker(generation);
             self.telnet_credential_request = None;
@@ -4756,7 +5449,7 @@ impl Terminal {
             if let Some(backend) = self.backend.take() {
                 backend.shutdown();
             }
-            self.prepare_surface_for_reconnect();
+            self.prepare_surface_for_reconnect(false);
             self.connection_state = ConnectionState::Connecting;
             self.set_connection_active(false, cx);
             let generation = self.next_connection_generation();
@@ -4800,11 +5493,9 @@ impl Terminal {
         if let Some(backend) = self.backend.take() {
             backend.shutdown();
         }
-        if let Some(session_manager) = self.ssh_session_manager.take() {
-            cx.spawn(async move |_, _| {
-                let _ = session_manager.disconnect().await;
-            })
-            .detach();
+        self.take_ssh_session_manager(cx);
+        if let Some(config) = self.ssh_base_config.clone() {
+            self.retire_shared_session_slot(&config, cx);
         }
         self.connection_state = ConnectionState::Disconnected { error: None };
         self.set_connection_active(false, cx);
@@ -4812,18 +5503,43 @@ impl Terminal {
         true
     }
 
-    fn prepare_surface_for_reconnect(&mut self) {
-        // Keep the primary grid and scrollback, but never carry a stale full-screen
-        // alternate-screen application (such as Vim) into the replacement backend.
+    /// 清空当前画面与回滚缓冲，用于用户手动重连时丢弃旧会话残留（#592）。
+    fn clear_terminal_screen_and_scrollback<T>(term: &mut Term<T>)
+    where
+        T: alacritty_terminal::event::EventListener,
+    {
+        let mut processor: Processor<StdSyncHandler> = Processor::new();
+        processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H");
+        term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+    }
+
+    fn prepare_surface_for_reconnect(&mut self, reset_screen: bool) {
+        // 默认保留主网格与回滚，只退出残留的全屏程序（如 Vim），
+        // 但绝不把上一个后端留下的全屏应用画面带进新连接。
         let mut term = self.term.lock();
         if term.mode().contains(TermMode::ALT_SCREEN) {
             let mut processor: Processor<StdSyncHandler> = Processor::new();
             processor.advance(&mut *term, b"\x1b[?1049l");
             term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
         }
+        if reset_screen {
+            // 用户手动重连时清掉旧会话画面与回滚，避免堡垒机菜单之类的残留文字
+            // 让人误以为没有重新连接（#592）。
+            Self::clear_terminal_screen_and_scrollback(&mut *term);
+        }
         drop(term);
         self.child_exited = None;
         self.reported_working_dir = None;
+        if let Some(controller) = self.tmux.controller.take() {
+            controller.shutdown();
+        }
+        self.tmux.config_generation = self.tmux.config_generation.saturating_add(1);
+        self.tmux.state = None;
+        self.tmux.interactive_tty = None;
+        self.tmux.probe_in_flight = false;
+        self.tmux.probe_last_started = None;
+        self.tmux.reconnect_attempt = 0;
+        self.tmux.reconnect_scheduled = false;
     }
 
     pub fn host_key_verification_request(&self) -> Option<HostKeyVerificationRequest> {
@@ -4883,7 +5599,7 @@ impl Terminal {
         if let Some(backend) = self.backend.take() {
             backend.shutdown();
         }
-        self.prepare_surface_for_reconnect();
+        self.prepare_surface_for_reconnect(false);
 
         let generation = self.next_connection_generation();
         self.record_connection_generation_marker(generation);
@@ -4896,12 +5612,12 @@ impl Terminal {
         self.ssh_mfa_responder = None;
         self.ssh_credential_request = None;
 
-        if let Some(session_manager) = self.ssh_session_manager.take() {
-            cx.spawn(async move |_, _| {
-                let _ = session_manager.disconnect().await;
-            })
-            .detach();
-        }
+        self.take_ssh_session_manager(cx);
+
+        // 共享会话服务按 ConnectionKey 缓存 SshSessionManager，而 ConnectionKey
+        // 不包含单次确认过的 confirmed_keys；若不先淘汰旧槽位，重试时会继续命中
+        // 持有旧 HostKeyVerifier 的 manager，导致“更新并保存 / 仅此次信任”完全不生效。
+        self.retire_shared_session_slot(&retry_config, cx);
 
         if !self.start_ssh_connection_attempt(retry_config, responder, generation, cx) {
             self.connection_state = ConnectionState::Disconnected {
@@ -4930,6 +5646,9 @@ impl Terminal {
         }
         if let Some(ref backend) = self.backend {
             backend.shutdown();
+        }
+        if let Some(controller) = &self.tmux.controller {
+            controller.shutdown();
         }
         if let Ok(recording_runtime) = &self.recording_runtime {
             if let Err(error) = recording_runtime.shutdown() {
@@ -5156,25 +5875,49 @@ async fn receive_terminal_event_for_gpui(
     Some(event)
 }
 
+/// 注入应用级 SSH 会话服务（由装配层在启动时调用一次）。
+///
+/// 重复注入是编程错误：全局句柄应当只由领域装配建立一次。
+pub fn install_ssh_session_service(service: ssh::SshSessionService, cx: &mut App) {
+    assert!(
+        cx.try_global::<GlobalSshSessionServiceHandle>().is_none(),
+        "Terminal SSH session service handle must be installed exactly once"
+    );
+    cx.set_global(GlobalSshSessionServiceHandle { service });
+}
+
+/// 装配层注入的应用级 SSH 会话服务句柄。
+///
+/// `terminal` crate 不依赖任何领域装配 crate；`shell_domain::init` 负责在
+/// 启动时 `cx.set_global` 本句柄，Terminal 连接尝试经它拿共享服务。
+#[derive(Clone)]
+pub(crate) struct GlobalSshSessionServiceHandle {
+    pub(crate) service: ssh::SshSessionService,
+}
+
+impl gpui::Global for GlobalSshSessionServiceHandle {}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "macos")]
     use super::with_local_terminal_default_env;
     use super::{
         AutomaticSessionLogRequestInput, CommandRecordGate, ConnectionState,
-        HostKeyVerificationReason, HostKeyVerificationRequest, LocalConfig, SessionLockState,
-        SshConnectionUpdate, SshCredentialPromptPolicy, TermDimensions, Terminal,
-        TerminalConnectionKind, TerminalMfaPrompt, TerminalMfaRequest, TerminalMfaResponder,
-        TerminalScrollProxy, TerminalSessionMode, TerminalSshCredentials,
-        build_automatic_session_log_request, build_cd_command, build_ssh_base_init_commands,
-        build_ssh_init_commands, clear_screen_shell_redraw_bytes, compose_ssh_init_commands,
-        flush_pending_terminal_events, format_connection_error, host_key_verification_request,
-        is_reconnect_generation, is_ssh_password_prompt, keyboard_interactive_answers_for_terminal,
-        merge_history_matches, normalize_history_matches, parse_stored_telnet_params,
-        receive_terminal_event_for_gpui, recent_text_from_term, remote_shell_history_allowed,
+        HostKeyVerificationReason, HostKeyVerificationRequest, LocalConfig,
+        REMOTE_HISTORY_SPLIT_MARKER, SessionLockState, SshConnectionUpdate,
+        SshCredentialPromptPolicy, TermDimensions, Terminal, TerminalConnectionKind,
+        TerminalMfaPrompt, TerminalMfaRequest, TerminalMfaResponder, TerminalScrollProxy,
+        TerminalSessionMode, TerminalSshCredentials, TmuxRuntime,
+        build_automatic_session_log_request, build_cd_command, build_remote_history_load_command,
+        build_ssh_base_init_commands, build_ssh_init_commands, clear_screen_shell_redraw_bytes,
+        compose_ssh_init_commands, flush_pending_terminal_events, format_connection_error,
+        host_key_verification_request, is_reconnect_generation, is_ssh_password_prompt,
+        keyboard_interactive_answers_for_terminal, merge_history_matches,
+        normalize_history_matches, parse_remote_history_output, parse_stored_telnet_params,
+        receive_terminal_event_for_gpui, recent_text_from_term,
         resolve_default_windows_shell_from_env, resolve_local_working_dir,
         resolve_local_workspace_root, resolve_ssh_connection, send_coalesced_wakeup,
-        shell_escape_arg, should_install_connected_backend,
+        shell_escape_arg, shares_ssh_transport, should_install_connected_backend,
         should_retry_ssh_without_keyboard_interactive, ssh_config_with_confirmed_host_key,
         ssh_config_with_runtime_credentials,
     };
@@ -5346,6 +6089,8 @@ mod tests {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -5372,6 +6117,7 @@ mod tests {
             connection_kind: TerminalConnectionKind::Ssh,
             local_restart: None,
             scrollback_lines: 10_000,
+            tmux: TmuxRuntime::default(),
         }
     }
 
@@ -6295,6 +7041,7 @@ mod tests {
         let mut connection = StoredConnection::new_ssh(
             "Latest SSH".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -6328,6 +7075,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6367,6 +7115,7 @@ mod tests {
         let connection = StoredConnection::new_ssh(
             "Prompted SSH".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -6400,6 +7149,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6446,6 +7196,7 @@ mod tests {
         let connection = StoredConnection::new_ssh(
             "No keyboard-interactive".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -6479,6 +7230,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6511,6 +7263,7 @@ mod tests {
         let connection = StoredConnection::new_ssh(
             "Host-key retry".to_string(),
             SshParams {
+                isolate_session: None,
                 otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
@@ -6544,6 +7297,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         );
@@ -6833,21 +7587,46 @@ mod tests {
     }
 
     #[test]
-    fn remote_shell_history_is_skipped_when_shell_integration_is_disabled() {
-        assert!(remote_shell_history_allowed(false));
+    fn empty_shell_history_reports_an_unavailable_hint() {
+        // issue #570：堡垒机既没有 shell 集成，也可能读不到历史文件。
+        // 这时要发出提示事件，而不是让历史面板静默为空。
+        let source = include_str!("terminal.rs");
+        let production = source.split("mod tests").next().unwrap_or_default();
+        let loader = production
+            .split("fn spawn_ssh_history_loader")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    fn ").next())
+            .expect("spawn_ssh_history_loader 必须存在");
         assert!(
-            !remote_shell_history_allowed(true),
-            "禁用 Shell 集成就是在声明目标只承受得起裸 shell，额外 exec 必须一起关掉"
+            loader.contains("ShellHistoryUnavailable"),
+            "读不到历史时要通知视图层"
+        );
+        assert!(loader.contains("is_empty"), "空历史也要提示");
+    }
+
+    #[test]
+    fn loading_shell_history_also_imports_it_into_the_command_history_store() {
+        // issue #570：历史面板读的是持久化命令库。只把 shell 历史文件塞进内存
+        // 不够——没有 shell 集成（拿不到 OSC 133）的会话，面板会一直是空的。
+        let source = include_str!("terminal.rs");
+        let production = source.split("mod tests").next().unwrap_or_default();
+        let body = production
+            .split("fn set_persisted_history")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    fn ").next())
+            .expect("set_persisted_history 必须存在");
+        assert!(
+            body.contains("import_shell_history"),
+            "shell 历史文件要导入命令历史库"
+        );
+        assert!(
+            body.contains("CommandHistoryChanged"),
+            "导入成功后要通知历史面板刷新"
         );
     }
 
-    /// 回归守卫（issue #532）：禁用 Shell 集成时不得再读远端历史。
-    ///
-    /// 历史读取在同一个 SSH transport 上额外开 exec channel 执行 `sh -lc ...`；
-    /// 锐捷 S6250 这类设备会把它当成非法命令回显并断开连接，现场表现为登录后
-    /// 未输入任何内容就刷 `% Unknown command` / `File failed`。
     #[test]
-    fn ssh_history_loader_is_gated_by_the_shell_integration_setting() {
+    fn ssh_history_loader_runs_only_for_the_connected_transport() {
         let source = include_str!("terminal.rs");
         let production = source.split("mod tests").next().unwrap_or_default();
         assert_eq!(
@@ -6858,24 +7637,18 @@ mod tests {
             "远端历史读取应当只有一个触发点，便于统一受门禁约束"
         );
 
-        let attempt = production
-            .split("fn start_ssh_connection_attempt")
+        let connected = production
+            .split("fn handle_ssh_result")
             .nth(1)
-            .expect("start_ssh_connection_attempt 必须存在");
-        assert!(
-            attempt.contains(
-                "let load_remote_history = remote_shell_history_allowed(config.disable_shell_integration);"
-            ),
-            "门禁必须在 config 被移入连接任务之前由禁用开关算出"
-        );
-        let gated = attempt
-            .split("if load_remote_history")
-            .nth(1)
-            .unwrap_or_default();
-        assert!(
-            gated.contains("Self::spawn_ssh_history_loader("),
-            "历史读取必须包在 load_remote_history 门禁里，不能无条件调用"
-        );
+            .and_then(|handler| handler.split("Ok(Err(e)) =>").next())
+            .expect("handle_ssh_result must handle successful connections");
+        let install = connected
+            .find("self.backend = Some(Box::new(backend));")
+            .expect("install the connected SSH backend");
+        let history = connected
+            .find("Self::spawn_ssh_history_loader(")
+            .expect("load history only after SSH connection succeeds");
+        assert!(install < history);
     }
 
     #[test]
@@ -7029,7 +7802,11 @@ mod tests {
         command
             .arg("-i")
             .arg("-c")
-            .arg("print -r -- ${_ONETCLI_SHELL_INTEGRATED:-missing}")
+            // 非 tmux 会话的幂等标记值就是空串，不能用 `${VAR:-missing}` 判断集成是否加载。
+            .arg(
+                "if typeset -f __onetcli_precmd_zsh >/dev/null 2>&1; \
+                 then print -r -- integrated; else print -r -- missing; fi",
+            )
             .env("HOME", &home_dir);
         for (key, value) in env_pairs {
             command.env(key, value);
@@ -7040,7 +7817,7 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stdout.lines().any(|line| line == "1"),
+            stdout.lines().any(|line| line == "integrated"),
             "zsh 应加载生成的 .zshrc 并 source shell integration，stdout: {stdout:?}"
         );
         assert!(
@@ -7057,6 +7834,68 @@ mod tests {
         );
         assert_eq!(normalize_history_command("   "), None);
         assert_eq!(normalize_history_command("\n\t"), None);
+    }
+
+    #[test]
+    fn remote_history_load_command_probes_common_history_files() {
+        // issue #570：明御堡垒机等设备的历史文件不是 bash/zsh 默认位置，
+        // 读取时要覆盖 $HISTFILE 与 .sh_history/.history 等常见写法。
+        let command = build_remote_history_load_command();
+        for expected in [
+            "\"$HISTFILE\"",
+            ".bash_history",
+            ".zsh_history",
+            ".sh_history",
+            ".history",
+            "tail -n 512",
+        ] {
+            assert!(
+                command.contains(expected),
+                "历史读取命令应当覆盖 {expected}：{command}"
+            );
+        }
+        assert_eq!(
+            1,
+            command.matches("sh -lc").count(),
+            "仍然只开一次 exec，避免触发 #532 的受限设备断连"
+        );
+    }
+
+    #[test]
+    fn parse_remote_history_output_reads_every_marked_section() {
+        let output = format!(
+            "\n{marker}\ngit status\ncargo test\n{marker}\n: 1710000000:0;git stash\n{marker}\n\n{marker}\nll -la\n",
+            marker = REMOTE_HISTORY_SPLIT_MARKER
+        );
+
+        let commands = parse_remote_history_output(&output);
+
+        assert_eq!(
+            commands,
+            vec!["git status", "cargo test", "git stash", "ll -la"],
+            "每段都要解析，空段跳过"
+        );
+    }
+
+    #[test]
+    fn parse_remote_history_output_falls_back_without_markers() {
+        let commands = parse_remote_history_output("ls -la\ncd /tmp\n");
+
+        assert_eq!(commands, vec!["ls -la", "cd /tmp"]);
+    }
+
+    #[test]
+    fn parse_remote_history_output_skips_bash_history_epoch_markers() {
+        // 远端 `~/.bash_history` 里 `#<epoch>` 是 bash 写的时间戳行，
+        // 不能当成命令导入（否则会在「命令历史」面板里出现一堆 `#17957…`）。
+        let output = format!(
+            "\n{marker}\n#1795775464\ncd /data/navop/navop\n{marker}\n#1795775467\ncodex\n",
+            marker = REMOTE_HISTORY_SPLIT_MARKER
+        );
+
+        let commands = parse_remote_history_output(&output);
+
+        assert_eq!(commands, vec!["cd /data/navop/navop", "codex"]);
     }
 
     #[test]
@@ -7246,7 +8085,7 @@ mod tests {
             "\r\n\x1b[33m[connection lost]\x1b[0m\r\n\x1b[2mpress enter to reconnect\x1b[0m\r\n"
         ));
 
-        let snapshot = recent_text_from_term(&terminal.term, 10);
+        let snapshot = recent_text_from_term(&terminal.term.lock(), 10);
         assert!(snapshot.text.contains("[connection lost]"));
         assert!(snapshot.text.contains("press enter to reconnect"));
         assert!(snapshot.text.contains("remote output"));
@@ -7262,7 +8101,7 @@ mod tests {
         terminal.session_mode = TerminalSessionMode::RecordingPlayback;
 
         assert!(!terminal.inject_system_text("should not appear\r\n"));
-        let snapshot = recent_text_from_term(&terminal.term, 5);
+        let snapshot = recent_text_from_term(&terminal.term.lock(), 5);
         assert!(!snapshot.text.contains("should not appear"));
     }
 
@@ -7669,6 +8508,35 @@ mod tests {
     }
 
     #[test]
+    fn manual_reconnect_preparation_clears_the_stale_screen_and_scrollback() {
+        let (event_tx, _event_rx) = unbounded_channel();
+        let (term, _event_proxy, _colors, _performance_metrics) =
+            Terminal::create_term_with_metrics(
+                80,
+                24,
+                10_000,
+                event_tx.clone(),
+                Arc::new(TerminalPerformanceMetrics::enabled()),
+            );
+        let mut processor: Processor<StdSyncHandler> = Processor::new();
+        processor.advance(&mut *term.lock(), b"bastion menu: 17");
+        {
+            let term = term.lock();
+            assert_eq!(term.grid()[Line(0)][Column(0)].c, 'b');
+        }
+
+        // 手动重连前的清理要能把旧会话画面与回滚一起清掉（#592）。
+        {
+            let mut term = term.lock();
+            Terminal::clear_terminal_screen_and_scrollback(&mut term);
+        }
+        let term = term.lock();
+        assert_eq!(term.grid()[Line(0)][Column(0)].c, ' ');
+        assert_eq!(term.grid()[Line(0)][Column(16)].c, ' ');
+        assert_eq!(term.columns(), 80);
+    }
+
+    #[test]
     fn reconnect_preparation_preserves_buffer_and_clears_stale_connection_metadata() {
         let (event_tx, _event_rx) = unbounded_channel();
         let (term, event_proxy, _colors, performance_metrics) = Terminal::create_term_with_metrics(
@@ -7710,6 +8578,8 @@ mod tests {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -7736,6 +8606,7 @@ mod tests {
             connection_kind: TerminalConnectionKind::Ssh,
             local_restart: None,
             scrollback_lines: 10_000,
+            tmux: TmuxRuntime::default(),
         };
 
         let mut processor: Processor<StdSyncHandler> = Processor::new();
@@ -7755,7 +8626,7 @@ mod tests {
         assert_eq!(1, window.render_samples);
         assert_eq!(4_000_000.0, window.average_render_ns);
 
-        terminal.prepare_surface_for_reconnect();
+        terminal.prepare_surface_for_reconnect(false);
         assert!(Arc::ptr_eq(
             &shared_metrics,
             &terminal.performance_metrics()
@@ -7777,6 +8648,136 @@ mod tests {
     }
 
     #[test]
+    fn tmux_active_pane_overrides_osc7_for_cwd_and_reported_path() {
+        let mut terminal =
+            test_terminal_with_recording_runtime(Terminal::create_recording_runtime(
+                unbounded_channel().0,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ));
+        terminal.reported_working_dir = Some(crate::osc::ReportedWorkingDir::new(
+            Some("remote-host"),
+            "/old".to_string(),
+        ));
+        terminal.tmux.state = Some(crate::tmux::TmuxSessionState {
+            session_id: "$0".to_string(),
+            session_name: "main".to_string(),
+            attached: true,
+            windows: vec![crate::tmux::TmuxWindow {
+                id: "@1".to_string(),
+                index: "0".to_string(),
+                name: "editor".to_string(),
+                active: true,
+            }],
+            panes: vec![crate::tmux::TmuxPane {
+                id: "%1".to_string(),
+                window_id: "@1".to_string(),
+                width: 80,
+                height: 24,
+                window_active: true,
+                active_in_window: true,
+                cwd: Some("/tmux/project".to_string()),
+                command: "bash".to_string(),
+                command_running: None,
+                command_status: None,
+                in_mode: false,
+                title: "shell".to_string(),
+                pid: 1,
+            }],
+            ..crate::tmux::TmuxSessionState::default()
+        });
+
+        assert_eq!(terminal.current_working_dir(), Some("/tmux/project"));
+        let reported = terminal
+            .tmux_reported_working_dir()
+            .expect("tmux reported cwd");
+        assert_eq!(reported.path, "/tmux/project");
+        assert_eq!(reported.host.as_deref(), Some("remote-host"));
+
+        terminal.tmux.state = None;
+        assert_eq!(terminal.current_working_dir(), Some("/old"));
+    }
+
+    #[test]
+    fn user_initiated_reconnect_and_disconnect_retire_shared_ssh_slots() {
+        let source = include_str!("terminal.rs");
+        let reconnect = source
+            .split_once("pub fn reconnect(")
+            .expect("SSH reconnect implementation should exist")
+            .1
+            .split_once("pub fn disconnect(")
+            .expect("reconnect body should end before disconnect")
+            .0;
+        let disconnect = source
+            .split_once("pub fn disconnect(")
+            .expect("SSH disconnect implementation should exist")
+            .1
+            .split_once("fn prepare_surface_for_reconnect(")
+            .expect("disconnect body should end before reconnect preparation")
+            .0;
+        let helper = source
+            .split_once("fn retire_shared_session_slot(")
+            .expect("shared-session retirement helper should exist")
+            .1
+            .split_once("\n    fn ")
+            .expect("retirement helper should have a following method")
+            .0;
+
+        assert!(
+            reconnect.contains("retire_shared_session_slot(&base_config, cx)"),
+            "manual reconnect must not reacquire the stale shared transport"
+        );
+        assert!(
+            disconnect.contains("retire_shared_session_slot(&config, cx)"),
+            "manual disconnect must evict the shared transport for the next reconnect"
+        );
+        assert!(
+            helper.contains("service.retire(identity.connection_key())"),
+            "the helper must retire the registry slot"
+        );
+        assert!(
+            reconnect.contains("prepare_surface_for_reconnect(true)"),
+            "manual SSH reconnect must clear the stale screen and scrollback (#592)"
+        );
+    }
+
+    #[test]
+    fn isolate_session_skips_shared_transport_acquisition() {
+        assert!(
+            shares_ssh_transport(false),
+            "默认连接仍可与其他标签共享底层 transport"
+        );
+        assert!(
+            !shares_ssh_transport(true),
+            "开启独立会话后不得进入共享会话服务"
+        );
+
+        let source = include_str!("terminal.rs");
+        let attempt = source
+            .split_once("fn start_ssh_connection_attempt(")
+            .expect("SSH connection attempt should exist")
+            .1
+            .split_once("fn launch_ssh_connect(")
+            .expect("attempt body should end before the launch helper")
+            .0;
+        assert!(
+            attempt.contains("filter(|_| shares_ssh_transport(config.isolate_session))"),
+            "隔离会话必须在获取共享服务之前就被过滤掉"
+        );
+
+        let retire = source
+            .split_once("fn retire_shared_session_slot(")
+            .expect("shared-session retirement helper should exist")
+            .1
+            .split_once("\n    fn ")
+            .expect("retirement helper should have a following method")
+            .0;
+        assert!(
+            retire.contains("if !shares_ssh_transport(config.isolate_session) {"),
+            "隔离会话不在 registry 登记，不得操作共享槽位"
+        );
+    }
+
+    #[test]
     fn recent_text_reads_tail_from_scrollback_without_viewport_offset() {
         let (event_tx, _event_rx) = unbounded_channel();
         let (term, _event_proxy, _colors, _performance_metrics) =
@@ -7784,7 +8785,7 @@ mod tests {
         let mut processor: Processor<StdSyncHandler> = Processor::new();
         processor.advance(&mut *term.lock(), b"one\r\ntwo\r\nthree\r\nfour");
 
-        let snapshot = recent_text_from_term(&term, 2);
+        let snapshot = recent_text_from_term(&term.lock(), 2);
 
         assert_eq!("three\nfour", snapshot.text);
         assert_eq!(2, snapshot.returned_lines);
@@ -7801,13 +8802,13 @@ mod tests {
 
         processor.advance(&mut *term.lock(), b"\x1b[?1049h-- INSERT --");
         assert!(
-            recent_text_from_term(&term, 3).alt_screen,
+            recent_text_from_term(&term.lock(), 3).alt_screen,
             "进入备用屏幕后应报告全屏程序占用"
         );
 
         processor.advance(&mut *term.lock(), b"\x1b[?1049l");
         assert!(
-            !recent_text_from_term(&term, 3).alt_screen,
+            !recent_text_from_term(&term.lock(), 3).alt_screen,
             "退出备用屏幕后应恢复普通模式"
         );
     }
@@ -7840,7 +8841,7 @@ mod tests {
             assert!(term.history_size() > 0, "内容应按行数溢出屏幕历史");
         }
 
-        let snapshot = recent_text_from_term(&term, 5);
+        let snapshot = recent_text_from_term(&term.lock(), 5);
         assert_eq!(Some("one".to_string()), snapshot.selection);
         assert!(
             snapshot.display_offset > 0,
@@ -7955,11 +8956,13 @@ mod tests {
         let parser_guard = term.lock();
 
         assert_eq!(None, proxy.try_snapshot());
+        assert_eq!(None, proxy.try_recent_text(3));
         assert!(!proxy.try_set_display_offset(1));
         assert!(!proxy.try_scroll_display_delta(1));
 
         drop(parser_guard);
         assert_eq!(Some(proxy.snapshot()), proxy.try_snapshot());
+        assert_eq!(Some(proxy.recent_text(3)), proxy.try_recent_text(3));
     }
 
     #[test]
@@ -8053,6 +9056,8 @@ mod tests {
             ssh_config: None,
             ssh_base_config: None,
             ssh_session_manager: None,
+            ssh_session_lease: None,
+            ssh_credential_revision: None,
             ssh_credential_prompt_policy: SshCredentialPromptPolicy::default(),
             ssh_credential_request: None,
             ssh_keyboard_interactive_enabled: false,
@@ -8079,6 +9084,7 @@ mod tests {
             connection_kind: TerminalConnectionKind::Ssh,
             local_restart: None,
             scrollback_lines: 10_000,
+            tmux: TmuxRuntime::default(),
         };
 
         terminal.set_scrollback_lines(250_000);
@@ -8096,6 +9102,18 @@ mod tests {
 
         let error = parse_stored_telnet_params(&conn).expect_err("非法 JSON 应解析失败");
         assert!(error.contains("Telnet 连接参数损坏或不兼容"));
+    }
+
+    #[test]
+    fn tmux_reconnect_delay_uses_bounded_exponential_backoff() {
+        assert_eq!(super::tmux_reconnect_delay(0), Duration::from_millis(500));
+        assert_eq!(super::tmux_reconnect_delay(1), Duration::from_secs(1));
+        assert_eq!(super::tmux_reconnect_delay(3), Duration::from_secs(4));
+        assert_eq!(super::tmux_reconnect_delay(6), Duration::from_secs(30));
+        assert_eq!(
+            super::tmux_reconnect_delay(u8::MAX),
+            Duration::from_secs(30)
+        );
     }
 }
 

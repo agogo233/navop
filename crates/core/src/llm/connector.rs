@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -7,11 +8,15 @@ use base64::Engine as _;
 use futures::Stream;
 use llm_connector::builder::LlmClientBuilder;
 use llm_connector::core::ProviderBuilder;
+use llm_connector::responses_chat::{
+    chat_request_to_responses_request, responses_response_to_chat_response,
+    responses_stream_to_chat_stream,
+};
 use llm_connector::types::{ChatRequest, ChatResponse, Message, Role, StreamingResponse};
 use llm_connector::{GenericProvider, HttpClient, LlmClient, OpenAIProtocol};
 use sha2::{Digest, Sha256};
 
-use super::types::{ProviderConfig, ProviderType};
+use super::types::{ApiMode, ProviderConfig, ProviderType};
 
 pub type ChatStream = Pin<Box<dyn Stream<Item = Result<StreamingResponse>> + Send>>;
 
@@ -35,6 +40,8 @@ const HUNYUAN_BASE_URL: &str = "https://api.hunyuan.cloud.tencent.com/v1";
 const XIAOMI_BASE_URL: &str = "https://api.xiaomimimo.com/v1";
 const XINFERENCE_BASE_URL: &str = "http://127.0.0.1:9997/v1";
 const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+/// Infistar 无限星河国内站；国际站为 https://infistar.ai/v1，可由用户改 api_base 切换。
+const INFISTAR_BASE_URL: &str = "https://infistar.cc/v1";
 /// Idle timeout: aborts a request only after this long without any bytes, so
 /// long streaming responses (thinking/CoT, tool loops) are not cut off.
 pub const LLM_CLIENT_TIMEOUT_SECS: u64 = 120;
@@ -57,11 +64,35 @@ pub trait LlmProvider: Send + Sync {
 
     async fn models(&self) -> Result<Vec<String>>;
     fn provider_name(&self) -> &str;
+
+    /// 当前协议是否通过 `reasoning_effort` 参数表达思考级别。
+    ///
+    /// 默认 `false`：只有明确实现这个参数的协议才下发，否则会被 llm-connector 的
+    /// 能力校验直接拒绝（`... does not support reasoning_effort`）。
+    fn supports_reasoning_effort(&self) -> bool {
+        false
+    }
+
+    /// 流式响应是否保证以 `finish_reason` 收尾。
+    ///
+    /// 默认 `false`（宽松）：只有明确保证的协议才让桥接层把「流结束时没有
+    /// `finish_reason`」判成失败。否则一个从不发该字段的网关会让每一轮都报错，
+    /// 反倒比现在的静默截断更难用。
+    fn enforces_stream_finish_reason(&self) -> bool {
+        false
+    }
 }
 
 pub struct LlmConnector {
     client: LlmClient,
     provider_type: ProviderType,
+    /// 用户在该供应商上配置的额外请求头，聊天请求会随每次调用下发。
+    extra_headers: Vec<(String, String)>,
+    /// 该供应商走 `/chat/completions` 还是 `/responses`（issue #565）。
+    ///
+    /// 上层仍然只构造 `ChatRequest` 并消费 `ChatResponse` / `ChatStream`；选择
+    /// `Responses` 时由本类型做请求与响应的互转。
+    api_mode: ApiMode,
 }
 
 impl LlmConnector {
@@ -93,6 +124,8 @@ impl LlmConnector {
         Ok(Self {
             client,
             provider_type: config.provider_type,
+            extra_headers: config.extra_headers.clone(),
+            api_mode: config.api_mode,
         })
     }
 
@@ -214,9 +247,21 @@ fn client_from_config(config: &ProviderConfig, options: ClientOptions<'_>) -> Re
             &extra_headers,
             options,
         ),
+        // Infistar 是 OpenAI 兼容聚合网关，协议与通用兼容端点一致；用类型自己的
+        // service 名，便于请求头与用量来源区分。
+        ProviderType::Infistar => openai_compatible_client(
+            required_api_key(config, "Infistar")?,
+            provider_base_url(config, INFISTAR_BASE_URL),
+            "infistar",
+            &extra_headers,
+            options,
+        ),
         ProviderType::AzureOpenAI => azure_openai_client(config, options),
+        // 通用 OpenAI 兼容端点既可能是云端服务，也可能是 LM Studio / llama.cpp /
+        // magpie 这类本机网关；后者不校验鉴权，留空 API Key 是合法配置。真正需要
+        // 鉴权的云服务会在请求时返回 401，不应在构建阶段一刀切拦下。
         ProviderType::OpenAICompatible => openai_compatible_client(
-            required_api_key(config, "OpenAI Compatible")?,
+            config.api_key.as_deref().unwrap_or(""),
             required_base_url(config, "OpenAI Compatible")?,
             &config.name,
             &extra_headers,
@@ -396,6 +441,7 @@ pub fn default_api_base(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::Xiaomi => Some(XIAOMI_BASE_URL),
         ProviderType::Xinference => Some(XINFERENCE_BASE_URL),
         ProviderType::OpenCodeGo => Some(OPENCODE_GO_BASE_URL),
+        ProviderType::Infistar => Some(INFISTAR_BASE_URL),
         ProviderType::AzureOpenAI | ProviderType::OpenAICompatible => None,
     }
 }
@@ -416,19 +462,70 @@ fn aliyun_prefers_compatible_mode(config: &ProviderConfig) -> bool {
             .unwrap_or(false)
 }
 
+impl LlmConnector {
+    /// 把供应商级请求头并入本次请求；请求自带同名头优先。
+    fn request_with_config_headers(&self, request: &ChatRequest) -> ChatRequest {
+        if self.extra_headers.is_empty() {
+            return request.clone();
+        }
+        let mut headers: HashMap<String, String> = self
+            .extra_headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        if let Some(extra) = request.extra_headers.as_ref() {
+            headers.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let mut request = request.clone();
+        request.extra_headers = Some(headers);
+        request
+    }
+
+    /// 是否真的走 `/responses`。
+    ///
+    /// 只有协议自身声明支持 Responses API 时才切换；其它协议（Anthropic、Gemini、
+    /// Ollama……）即便用户选了 Responses，也继续用各自的 chat 通道，避免把请求
+    /// 转换成对方并不认识的 `/responses` 报文。
+    fn uses_responses_api(&self) -> bool {
+        self.api_mode == ApiMode::Responses && self.client.capabilities().supports_responses_api
+    }
+}
+
 #[async_trait]
 impl LlmProvider for LlmConnector {
     async fn chat(&self, request: &ChatRequest) -> Result<String> {
-        let response = self.client.chat(request).await?;
-        Ok(response.content)
+        Ok(self.chat_completion(request).await?.content)
     }
 
     async fn chat_completion(&self, request: &ChatRequest) -> Result<ChatResponse> {
-        Ok(self.client.chat(request).await?)
+        let request = self.request_with_config_headers(request);
+        if !self.uses_responses_api() {
+            return Ok(self.client.chat(&request).await?);
+        }
+
+        let mut responses_request = chat_request_to_responses_request(&request)?;
+        // 非流式调用不应该被请求里残留的 stream 标记带进 SSE 分支。
+        responses_request.stream = None;
+        let response = self.client.invoke_responses(&responses_request).await?;
+        Ok(responses_response_to_chat_response(&response))
     }
 
     async fn chat_stream(&self, request: &ChatRequest) -> Result<ChatStream> {
-        let stream = self.client.chat_stream(request).await?;
+        let request = self.request_with_config_headers(request);
+        if !self.uses_responses_api() {
+            let stream = self.client.chat_stream(&request).await?;
+            return Ok(Box::pin(futures::stream::StreamExt::map(
+                stream,
+                |result| result.map_err(|e| anyhow::anyhow!("{}", e)),
+            )));
+        }
+
+        let responses_request = chat_request_to_responses_request(&request)?;
+        let stream = self
+            .client
+            .invoke_responses_stream(&responses_request)
+            .await?;
+        let stream = responses_stream_to_chat_stream(stream);
         Ok(Box::pin(futures::stream::StreamExt::map(
             stream,
             |result| result.map_err(|e| anyhow::anyhow!("{}", e)),
@@ -442,6 +539,18 @@ impl LlmProvider for LlmConnector {
 
     fn provider_name(&self) -> &str {
         self.provider_type.as_str()
+    }
+
+    fn supports_reasoning_effort(&self) -> bool {
+        self.client.capabilities().reasoning_request_strategy
+            == llm_connector::protocols::common::capabilities::ReasoningRequestStrategy::ReasoningEffort
+    }
+
+    /// llm-connector 的各协议适配器都会在流尾写入 `finish_reason`（OpenAI 兼容协议的
+    /// 终包、`/responses` 的 completed/incomplete 事件、Anthropic 的 message_delta、
+    /// Ollama 的 done 分片），因此缺失它即代表流被异常中断。
+    fn enforces_stream_finish_reason(&self) -> bool {
+        true
     }
 }
 
@@ -607,6 +716,38 @@ mod tests {
             &config,
             Some("http://"),
         ));
+    }
+
+    #[test]
+    fn openai_compatible_without_api_key_builds_for_keyless_local_gateway() {
+        let config = ProviderConfig {
+            provider_type: ProviderType::OpenAICompatible,
+            name: "magpie".to_string(),
+            api_key: None,
+            api_base: Some("http://127.0.0.1:3425/v1".to_string()),
+            model: "deepseek-v4-flash".to_string(),
+            ..Default::default()
+        };
+
+        LlmConnector::from_config(&config).expect("无需鉴权的本地 OpenAI 兼容网关不应要求 API key");
+    }
+
+    #[test]
+    fn openai_compatible_still_requires_api_base() {
+        let config = ProviderConfig {
+            provider_type: ProviderType::OpenAICompatible,
+            name: "magpie".to_string(),
+            api_key: None,
+            api_base: None,
+            model: "deepseek-v4-flash".to_string(),
+            ..Default::default()
+        };
+
+        let error = LlmConnector::from_config(&config)
+            .err()
+            .expect("OpenAI 兼容端点必须显式配置 API Base");
+
+        assert_eq!("Base URL required for OpenAI Compatible", error.to_string());
     }
 
     #[tokio::test]
@@ -822,6 +963,186 @@ mod tests {
             &config,
             Some("http://"),
         ));
+    }
+
+    /// 选择 Responses 接口后，chat 请求必须发到 `/responses`，响应也要还原成
+    /// `ChatResponse`（issue #565：豆包等端点只提供 `/responses`）。
+    #[tokio::test]
+    async fn responses_api_mode_sends_chat_requests_to_the_responses_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = vec![0u8; 8192];
+            let bytes_read = socket.read(&mut request).await.expect("read request");
+            let request = String::from_utf8_lossy(&request[..bytes_read]).to_string();
+            let body = r#"{"id":"resp_1","object":"response","created_at":7,"model":"gpt-4.1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write response");
+            request
+        });
+
+        let config = ProviderConfig {
+            id: 46,
+            name: "responses".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some(format!("http://{address}/v1")),
+            model: "gpt-4.1".to_string(),
+            api_mode: ApiMode::Responses,
+            ..Default::default()
+        };
+        let connector = LlmConnector::from_config(&config).expect("build connector");
+        let request = ChatRequest {
+            model: "gpt-4.1".to_string(),
+            messages: vec![Message::text(Role::User, "hi")],
+            ..Default::default()
+        };
+
+        let response = connector
+            .chat_completion(&request)
+            .await
+            .expect("chat through the responses api");
+        assert_eq!("你好", response.content);
+        assert_eq!(3, response.prompt_tokens());
+
+        let request = server.await.expect("server task");
+        assert!(
+            request.starts_with("POST /v1/responses "),
+            "unexpected request path: {request}"
+        );
+        assert!(
+            !request.to_ascii_lowercase().contains("/chat/completions"),
+            "Responses 模式不应再请求 chat/completions: {request}"
+        );
+        assert!(
+            request.contains("\"input\""),
+            "chat 消息应转成 Responses input: {request}"
+        );
+    }
+
+    /// 默认的 Chat Completions 模式必须保持原有端点，避免这次改造改变老行为。
+    #[tokio::test]
+    async fn chat_completions_api_mode_keeps_the_chat_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = vec![0u8; 8192];
+            let bytes_read = socket.read(&mut request).await.expect("read request");
+            let request = String::from_utf8_lossy(&request[..bytes_read]).to_string();
+            let body = r#"{"id":"chatcmpl_1","object":"chat.completion","created":7,"model":"gpt-4.1","choices":[{"index":0,"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}]}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write response");
+            request
+        });
+
+        let config = ProviderConfig {
+            id: 47,
+            name: "chat".to_string(),
+            provider_type: ProviderType::OpenAICompatible,
+            api_key: Some("sk-test".to_string()),
+            api_base: Some(format!("http://{address}/v1")),
+            model: "gpt-4.1".to_string(),
+            ..Default::default()
+        };
+        let connector = LlmConnector::from_config(&config).expect("build connector");
+        let request = ChatRequest {
+            model: "gpt-4.1".to_string(),
+            messages: vec![Message::text(Role::User, "hi")],
+            ..Default::default()
+        };
+
+        let response = connector
+            .chat_completion(&request)
+            .await
+            .expect("chat through the chat completions api");
+        assert_eq!("你好", response.content);
+
+        let request = server.await.expect("server task");
+        assert!(
+            request.starts_with("POST /v1/chat/completions "),
+            "默认模式应保持 chat/completions 端点: {request}"
+        );
+    }
+
+    /// 不支持 Responses API 的协议即使配置成 Responses，也必须继续走自己的 chat 通道，
+    /// 不能把请求改写成对方不认识的 `/responses` 报文。
+    #[tokio::test]
+    async fn responses_mode_falls_back_to_chat_for_protocols_without_responses_support() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = vec![0u8; 8192];
+            let bytes_read = socket.read(&mut request).await.expect("read request");
+            let request = String::from_utf8_lossy(&request[..bytes_read]).to_string();
+            let body = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-test","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write response");
+            request
+        });
+
+        let config = ProviderConfig {
+            id: 48,
+            name: "anthropic".to_string(),
+            provider_type: ProviderType::Anthropic,
+            api_key: Some("sk-ant-test".to_string()),
+            api_base: Some(format!("http://{address}")),
+            model: "claude-test".to_string(),
+            api_mode: ApiMode::Responses,
+            ..Default::default()
+        };
+        let connector = LlmConnector::from_config(&config).expect("build connector");
+        let request = ChatRequest {
+            model: "claude-test".to_string(),
+            messages: vec![Message::text(Role::User, "hi")],
+            ..Default::default()
+        };
+
+        connector
+            .chat_completion(&request)
+            .await
+            .expect("chat through the anthropic protocol");
+
+        let request = server.await.expect("server task");
+        assert!(
+            request.starts_with("POST /v1/messages "),
+            "不支持 Responses 的协议应继续走自身端点: {request}"
+        );
     }
 
     /// 新增供应商预置的默认地址。锁定取值，避免以后被无意改掉。

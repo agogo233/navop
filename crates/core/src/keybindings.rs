@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Action, App, KeyBinding, Keystroke, NoAction, OperatingSystem};
+use gpui::{Action, App, KeyBinding, Keystroke, OperatingSystem, Unbind};
 
 use crate::settings::AppSettings;
 
@@ -17,6 +17,9 @@ pub mod action_id {
     pub const APP_OPEN_TAB_SWITCHER: &str = "app.open_tab_switcher";
     pub const APP_SWITCH_NEXT_TAB: &str = "app.switch_next_tab";
     pub const APP_SWITCH_PREVIOUS_TAB: &str = "app.switch_previous_tab";
+    pub const APP_MOVE_TAB_LEFT: &str = "app.move_tab_left";
+    pub const APP_MOVE_TAB_RIGHT: &str = "app.move_tab_right";
+    pub const APP_RENAME_TAB: &str = "app.rename_tab";
     pub const APP_CLOSE_ACTIVE_TAB: &str = "app.close_active_tab";
     pub const APP_QUIT: &str = "app.quit";
     pub const HOME_QUICK_OPEN: &str = "home.quick_open";
@@ -26,11 +29,21 @@ pub mod action_id {
     pub const DB_OPEN_TABLE_QUERY: &str = "db.open_table_query";
     pub const DB_OPEN_TABLE_DESIGNER: &str = "db.open_table_designer";
     pub const DB_SELECT_ALL_OBJECTS: &str = "db.select_all_objects";
+    pub const DB_REFRESH: &str = "db.refresh";
+    pub const DB_SAVE_CHANGES: &str = "db.save_changes";
     pub const SQL_RUN_QUERY: &str = "sql.run_query";
     pub const SQL_RUN_ALL_QUERY: &str = "sql.run_all_query";
     pub const SQL_TOGGLE_COMMENT: &str = "sql.toggle_comment";
+    pub const SQL_RUN_CURSOR_STATEMENT: &str = "sql.run_cursor_statement";
+    pub const SQL_DELETE_LINE: &str = "sql.delete_line";
+    pub const SQL_DUPLICATE_LINE: &str = "sql.duplicate_line";
+    pub const SQL_SWAP_LINE_UP: &str = "sql.swap_line_up";
+    pub const SQL_UPPERCASE: &str = "sql.uppercase";
+    pub const SQL_LOWERCASE: &str = "sql.lowercase";
+    pub const SQL_EXECUTION_HISTORY: &str = "sql.execution_history";
     pub const TERMINAL_SEND_TAB: &str = "terminal.send_tab";
     pub const TERMINAL_SEND_SHIFT_TAB: &str = "terminal.send_shift_tab";
+    pub const TERMINAL_SEND_CTRL_B: &str = "terminal.send_ctrl_b";
     pub const TERMINAL_COPY: &str = "terminal.copy";
     pub const TERMINAL_PASTE: &str = "terminal.paste";
     pub const TERMINAL_SELECT_ALL: &str = "terminal.select_all";
@@ -38,6 +51,8 @@ pub mod action_id {
     pub const TERMINAL_CLEAR_SELECTION: &str = "terminal.clear_selection";
     pub const TERMINAL_SEARCH_FORWARD: &str = "terminal.search_forward";
     pub const TERMINAL_SEARCH_BACKWARD: &str = "terminal.search_backward";
+    pub const TERMINAL_HISTORY_SEARCH: &str = "terminal.history_search";
+    pub const TERMINAL_ACCEPT_NEXT_WORD: &str = "terminal.accept_next_word";
     pub const TERMINAL_TOGGLE_VI_MODE: &str = "terminal.toggle_vi_mode";
     pub const TERMINAL_INCREASE_FONT: &str = "terminal.increase_font";
     pub const TERMINAL_DECREASE_FONT: &str = "terminal.decrease_font";
@@ -46,8 +61,17 @@ pub mod action_id {
     pub const TERMINAL_SCROLL_LINE_DOWN: &str = "terminal.scroll_line_down";
     pub const TERMINAL_SCROLL_PAGE_UP: &str = "terminal.scroll_page_up";
     pub const TERMINAL_SCROLL_PAGE_DOWN: &str = "terminal.scroll_page_down";
+    pub const TERMINAL_SPLIT_RIGHT: &str = "terminal.split_right";
+    pub const TERMINAL_SPLIT_DOWN: &str = "terminal.split_down";
+    pub const TERMINAL_SPLIT_FOCUS_NEXT: &str = "terminal.split_focus_next";
+    pub const TERMINAL_SPLIT_FOCUS_PREVIOUS: &str = "terminal.split_focus_previous";
+    pub const TERMINAL_SPLIT_RESIZE_INCREASE: &str = "terminal.split_resize_increase";
+    pub const TERMINAL_SPLIT_RESIZE_DECREASE: &str = "terminal.split_resize_decrease";
+    pub const TERMINAL_SPLIT_RESET_RATIO: &str = "terminal.split_reset_ratio";
+    pub const TERMINAL_SPLIT_CLOSE_PANE: &str = "terminal.split_close_pane";
     pub const REMOTE_EDITOR_SEARCH: &str = "remote_editor.search";
     pub const REMOTE_EDITOR_REPLACE: &str = "remote_editor.replace";
+    pub const REMOTE_EDITOR_FORMAT: &str = "remote_editor.format";
     pub const REDIS_CLEAR_OUTPUT: &str = "redis.clear_output";
     pub const REDIS_COPY: &str = "redis.copy";
     pub const REDIS_PASTE: &str = "redis.paste";
@@ -100,8 +124,11 @@ pub fn load_dynamic_keybinding<A: Action>(
     context: Option<&str>,
     cx: &App,
 ) -> KeyBinding {
-    let context_predicate = context
-        .map(|context| gpui::KeyBindingContextPredicate::parse(context).unwrap().into());
+    let context_predicate = context.map(|context| {
+        gpui::KeyBindingContextPredicate::parse(context)
+            .unwrap()
+            .into()
+    });
     KeyBinding::load(
         keystrokes,
         Box::new(action),
@@ -130,9 +157,11 @@ where
         .bindings_for_action(&action)
         .map(|binding| shortcut_spec_from_binding(binding, cx.platform_info().os))
         .collect::<Vec<_>>();
+    // 仅定向解绑当前 action 的旧绑定，避免 NoAction 误杀同键位的其他全局/上级快捷键
+    let unbind_action = Unbind(action.name().into());
     let mut keybindings = rebind_shadow_shortcuts(defaults, &current, active)
         .into_iter()
-        .map(|shortcut| load_dynamic_keybinding(&shortcut, NoAction, context, cx))
+        .map(|shortcut| load_dynamic_keybinding(&shortcut, unbind_action.clone(), context, cx))
         .collect::<Vec<_>>();
     keybindings.extend(
         current
@@ -242,14 +271,14 @@ pub fn shortcut_spec_from_keystroke(keystroke: &Keystroke) -> Option<String> {
 mod tests {
     use std::collections::HashMap;
 
-    use gpui::{KeyBinding, KeyContext, Keymap, Keystroke, NoAction, actions};
+    use gpui::{Action, KeyBinding, KeyContext, Keymap, Keystroke, NoAction, Unbind, actions};
 
     use super::{
         keystroke_matches_shortcuts, rebind_shadow_shortcuts, resolve_shortcuts,
         shortcut_spec_from_keystroke,
     };
 
-    actions!(keybindings_tests, [TestAction]);
+    actions!(keybindings_tests, [TestAction, GlobalTabAction]);
 
     #[test]
     fn resolve_shortcuts_uses_valid_override() {
@@ -344,6 +373,36 @@ mod tests {
             old_bindings.is_empty(),
             "old binding should be shadowed, got {old_bindings:?}"
         );
+        assert_eq!(1, new_bindings.len());
+        assert!(new_bindings[0].action().partial_eq(&TestAction));
+    }
+
+    #[test]
+    fn targeted_unbind_preserves_other_global_action_on_rebound_default_shortcut() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("alt-[", GlobalTabAction, None),
+            KeyBinding::new("alt-[", TestAction, Some("TerminalView")),
+            KeyBinding::new(
+                "alt-[",
+                Unbind(TestAction.name().into()),
+                Some("TerminalView"),
+            ),
+            KeyBinding::new("ctrl-alt-left", TestAction, Some("TerminalView")),
+        ]);
+
+        let context = [KeyContext::parse("TerminalView").unwrap()];
+        let (old_bindings, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("alt-[").unwrap()], &context);
+        let (new_bindings, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("ctrl-alt-left").unwrap()], &context);
+
+        assert_eq!(
+            1,
+            old_bindings.len(),
+            "定向 Unbind 后同键位的全局快捷键不应被误杀，实际：{old_bindings:?}"
+        );
+        assert!(old_bindings[0].action().partial_eq(&GlobalTabAction));
         assert_eq!(1, new_bindings.len());
         assert!(new_bindings[0].action().partial_eq(&TestAction));
     }

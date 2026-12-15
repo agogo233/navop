@@ -16,10 +16,14 @@ mod auth;
 
 mod ai_chat_acp;
 mod app_init;
+mod chrome_palette;
+mod connection_deeplink;
 mod connection_sort;
 mod connection_type_menu;
 mod connection_visuals;
 mod credential_vault;
+#[cfg(all(feature = "nsh-db", feature = "database"))]
+mod db_extension_panels;
 #[cfg(feature = "nsh-host")]
 #[cfg(feature = "shell")]
 mod dev_extension_registry;
@@ -27,15 +31,19 @@ mod dev_extension_registry;
 #[cfg(feature = "shell")]
 mod dev_host_ops;
 mod env_file;
+<mod extension_panels;
 mod file_association;
 mod file_open;
 mod home;
 mod home_tab;
+mod jump_deeplink;
 mod license;
 #[cfg(feature = "shell")]
 mod local_terminal_profiles;
 mod master_key_dialogs;
 mod master_key_flow;
+#[cfg(feature = "shell")]
+mod monitor_tab;
 mod navigation_applications;
 mod navop_app;
 mod persistent_connection_sidebar;
@@ -46,14 +54,13 @@ mod personal_sync_runtime_tests;
 mod personal_sync_status;
 mod product;
 mod public_mcp_runtime;
+mod resource_mount;
 mod screenshot_safe;
 mod setting_tab;
 mod settings;
 mod sync_conflict_dialog;
 mod system_tray;
 mod team_tab;
-#[cfg(all(feature = "nsh-db", feature = "database"))]
-mod db_extension_panels;
 #[cfg(all(feature = "nsh-terminal", feature = "shell"))]
 mod terminal_extension_panels;
 mod toolbox_tab;
@@ -81,6 +88,9 @@ pub struct AppAssets {
 }
 
 pub(crate) const NAVOP_ICON_ASSET_PATH: &str = "navop/app-icon.png";
+
+/// 首页侧栏品牌区展示的圆角 logo（96px，避免为一个小小的标题加载 1024px 原图占显存）。
+pub(crate) const NAVOP_LOGO_ASSET_PATH: &str = "navop/logo.png";
 
 /// Navop 自带品牌图标(TDengine/MQTT)。
 ///
@@ -272,6 +282,12 @@ impl AssetSource for AppAssets {
             ))));
         }
 
+        if path == NAVOP_LOGO_ASSET_PATH {
+            return Ok(Some(std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../resources/branding/navop-logo.png"
+            ))));
+        }
+
         if let Some(asset) = navop_brand_icon(path) {
             return Ok(Some(asset));
         }
@@ -359,11 +375,27 @@ fn report_single_instance_failure(message: &str) {
 ///
 /// 三个应用 crate 各自定义自己的 `Product`（身份、领域包、初始化），这里只负责
 /// 与产品无关的启动流程：环境文件、路径、单实例、窗口、平台集成。
+/// 把 panic 写进应用日志：macOS 的崩溃报告只有地址没有信息，鼠标事件里
+/// 逃出边界（`panic_cannot_unwind`）还会直接 abort，日志是唯一能拿到 panic
+/// 文本与调用栈的地方。默认 hook 仍然保留，终端里照样能看到原文。
+fn install_panic_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(
+            target: "navop_app::panic",
+            "panic: {info}\nbacktrace:\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        default_hook(info);
+    }));
+}
+
 pub fn run_with<P>(product: P, version: &'static str)
 where
     P: domain_api::Product + 'static,
 {
     env_file::load_env_files();
+    install_panic_logger();
 
     // 身份必须先于一切按产品派生的行为（数据目录、密钥链、MCP 发现、更新 feed）
     // 确定；全量产品也走这条路径，避免维护两套启动顺序。
@@ -565,7 +597,10 @@ where
         }
         // 只有正式安装态才注册宿主文件关联；便携版与 debug 开发构建不应改写系统关联。
         // 独立产品不接管任何扩展名（`file_associations` 为空），文件关联始终归全量产品。
-        if one_core::app_paths::is_installed() && !product.identity().file_associations.is_empty() {
+        let identity = product.identity();
+        if one_core::app_paths::is_installed()
+            && (!identity.file_associations.is_empty() || !identity.url_schemes.is_empty())
+        {
             file_association::schedule_registration(cx);
         }
         notes::init(cx);
@@ -580,11 +615,19 @@ where
             AppSettings::current(cx).update_mirror.unwrap_or_default(),
         );
         universal_plugins::init(cx);
+        // 扩展目录此时已经可用，恢复工具箱自定义快捷键。
+        crate::home_tab::refresh_keybindings(cx);
         // 能力面（navop.db / terminal / app / ui）注册成 nsh 的 nativeModule：
         // UI set 是进程级整表替换，必须在任何 `AppView` 创建之前装好
         // （连同 `nsh/base`，否则页面连 `View` 都没有）。
         #[cfg(feature = "nsh-host")]
         universal_plugins::install_native_api();
+        #[cfg(feature = "nsh-host")]
+        universal_plugins::register_native_component(
+            json_view::NATIVE_COMPONENT,
+            std::rc::Rc::new(|context| json_view::component(context.component)),
+            cx,
+        );
         // navop.db 能力面：把数据库状态交给 nsh 宿主（tokio 线程上的
         // 扩展页面 SQL 调用经它执行；DataDomain::init 已装好 global）。
         // `db` 依赖只在 `database` feature 下存在；navop-shell 这类
@@ -596,7 +639,9 @@ where
         // 页面请求刷新 DB 树时，回主线程刷新所有打开着的树（db_view 拥有
         // 这些 Entity，nsh 宿主不依赖 db_view，所以用函数指针注入）。
         #[cfg(all(feature = "nsh-db", feature = "database"))]
-        universal_plugins::set_nsh_db_tree_refresh(db_view::db_tree_registry::refresh_open_db_trees);
+        universal_plugins::set_nsh_db_tree_refresh(
+            db_view::db_tree_registry::refresh_open_db_trees,
+        );
         // 终端侧边栏的扩展面板：catalog 提供面板声明，nsh 宿主提供视图。
         // 必须在 universal_plugins::init 之后（NshHost global 先就位）。
         #[cfg(all(feature = "nsh-terminal", feature = "shell"))]
@@ -605,6 +650,11 @@ where
         // 面板视图同样由 nsh 宿主创建。
         #[cfg(all(feature = "nsh-db", feature = "database"))]
         db_extension_panels::init_database_extension_panels(cx);
+        // 终端 / 数据库侧栏的「+」：跳到扩展市场的复合扩展列表。
+        // 无 nsh 宿主的构建不注册，侧栏因此也不会渲染这个入口。
+        if nsh_ui_available() {
+            extension_panels::init(cx);
+        }
         // 资源工作台的 terminal 页面需要宿主提供可嵌入终端;未注册时
         // 工作台渲染「此构建不可用」而不是崩溃。
         // dev 工程注册表与 `navop.dev` 操作集：nsh 宿主接管时也要装，
@@ -719,7 +769,7 @@ where
                         match request {
                             AppOpenRequest::ActivateAndOpenPaths(paths) => {
                                 for path in paths {
-                                    let input = file_open::FileOpenInput::Path(path);
+                                    let input = file_open::input_from_startup_argument(path);
                                     file_open::open_input(input, window, cx);
                                 }
                             }
@@ -1413,5 +1463,26 @@ mod quit_prompt_localization_tests {
                 "Tray.close_message_app",
             );
         }
+    }
+}
+
+/// 侧栏品牌区读取的 logo 必须真能从内嵌资源加载出来，否则界面只会剩一片空白。
+#[cfg(test)]
+mod sidebar_logo_asset_tests {
+    use super::{AppAssets, NAVOP_LOGO_ASSET_PATH};
+    use gpui::AssetSource as _;
+
+    #[test]
+    fn sidebar_logo_is_embedded_in_app_assets() {
+        let assets = AppAssets::new();
+        let bytes = assets
+            .load(NAVOP_LOGO_ASSET_PATH)
+            .expect("logo asset load")
+            .expect("logo asset should be embedded");
+
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "侧栏 logo 必须是可解码的 PNG"
+        );
     }
 }

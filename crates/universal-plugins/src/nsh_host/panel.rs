@@ -12,7 +12,7 @@ use gpui::{
     ParentElement, Render, Styled, Task, Window, div,
 };
 
-use super::{Trust, tab};
+use super::{Trust, permissions, tab};
 
 /// 一个扩展面板实例（`contributes.panels` 的一条已注册项）。
 ///
@@ -32,14 +32,17 @@ impl NshPanel {
     /// `contribution` 是所属 app 的贡献项（入口/后端/能力都取自它）；
     /// `panel` 提供面板 id 与标题。`when` 过滤与排序由宿主锚点在列出
     /// 面板时处理，这里只负责装载。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         contribution: extension_runtime::RegisteredShellAppContribution,
         panel: extension_runtime::RegisteredPanelContribution,
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -50,8 +53,10 @@ impl NshPanel {
             launch_context,
             tabs,
             surface_theme,
+            panel_maximize,
             service,
             trust,
+            permissions,
             dispatcher,
             cx,
         );
@@ -77,6 +82,16 @@ impl NshPanel {
     /// 面板标题。
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// 更新面板的覆盖主题（终端配色随主题/窗口透明度变化时由宿主调用）。
+    pub fn set_surface_theme(
+        &mut self,
+        theme: Option<nsh_platform_gpui::Theme>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inner
+            .update(cx, |inner, cx| inner.set_surface_theme(theme, cx));
     }
 
     /// 扩展停用/卸载：停掉内部页面并请求宿主移除本面板。

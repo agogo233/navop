@@ -15,6 +15,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use gpui::App;
 
+gpui::actions!(ai_chat_view, [OpenLlmProviderSettings]);
+
 pub use agent_runtime::{
     AgentResourceScope, DefaultTargetReason, ResourceCatalog, ResourceContext, ResourceId,
     ResourceScope,
@@ -62,6 +64,7 @@ mod persistence;
 mod plan_tools;
 mod provider;
 mod reasoning;
+mod reasoning_effort;
 mod resource_builder;
 #[cfg(test)]
 mod resource_builder_tests;
@@ -96,7 +99,7 @@ pub use acp::{
     build_acp_agent_configs, build_acp_agent_entries, builtin_acp_agent_preset,
     builtin_acp_agent_presets, current_acp_tool_mode, probe_agent_blocking, probe_fingerprint,
     set_acp_agent_config_provider, set_acp_permission_grant_provider, set_acp_tool_mode_provider,
-    set_current_acp_tool_mode,
+    set_current_acp_tool_mode, shutdown_all_connections,
 };
 pub use acp_agent_config::{
     AcpAgentConfigEvent, AcpAgentConfigNotifier, acp_agent_config_notifier,
@@ -135,6 +138,7 @@ pub use code_block::{
 };
 pub use connection_selector::{ConnectionSelector, ConnectionSelectorEvent};
 pub use default_panel::{DefaultAgentChatPanel, DefaultAgentChatPanelEvent};
+pub use empty_state::EmptyStatePromo;
 pub use expansion_state::ExpansionState;
 pub use find_shortcut::{
     AI_CHAT_COMPOSER_CONTEXT, AI_CHAT_FINDBAR_CONTEXT, AI_CHAT_SEARCH_CONTEXT, CloseTranscriptFind,
@@ -144,7 +148,8 @@ pub use find_shortcut::{
 };
 pub use input::{
     AgentComposerContext, AgentInput, AgentInputEvent, ComposerAgentOption, ComposerBranchOption,
-    ComposerMenuOption, ComposerModel, ComposerModelOption, ComposerPlanItem, ComposerScope,
+    ComposerMenuOption, ComposerModel, ComposerModelGuide, ComposerModelOption, ComposerPlanItem,
+    ComposerScope,
     ComposerTarget, ComposerWorkspaceInfo, ComposerWorkspaceOption, ComposerWorktreeState,
     ImageAttachment, MentionCompletionProvider, MentionItem, SlashCommandItem,
 };

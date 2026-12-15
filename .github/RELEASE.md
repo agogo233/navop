@@ -40,7 +40,8 @@ The build workflow checks out the requested tag, while the workflow itself runs 
 A pull request that only carries the `CHANGELOG.md` entry and the version bump does not need the platform matrix. `.github/workflows/ci.yml` classifies every pull request in the `classify` job through `script/release_pr.py check`:
 
 - The pull request qualifies only when every changed file is `CHANGELOG.md`, `Cargo.lock`, or one of the four version manifests (`crates/navop_app/Cargo.toml`, `apps/navop/Cargo.toml`, `apps/navop-shell/Cargo.toml`, `apps/navop-data/Cargo.toml`), and the `Cargo.toml` / `Cargo.lock` diff contains nothing but `version = "..."` lines. Any other file, or a dependency change in any manifest, keeps the full matrix.
-- When it qualifies, the `test` and `windows-rdp-probe` jobs are skipped and the release metadata is validated instead: all four manifests must carry the same version as the `navop_app` package in `Cargo.lock`, and the bilingual entry for that version must exist, be complete (`更新内容` / `修复与优化` plus `What's New` / `Fixes and Improvements`) and carry the CNB mirror line.
+- When it qualifies, the per-platform `build` jobs are skipped and the release metadata is validated instead: all four manifests must carry the same version as the `navop_app` package in `Cargo.lock`, and the bilingual entry for that version must exist, be complete (`更新内容` / `修复与优化` plus `What's New` / `Fixes and Improvements`) and carry the CNB mirror line.
+- Each CI `build` job is one runner that normally runs that platform's tests, the three products' build-shape checks, the opt-in `embedded-webview` check (Linux) and the Windows RDP probe after `push` to `main` — the same "one runner per platform, products looped inside the runner" layout as `release.yml`.
 - `CI gate` stays the only required status check, and it still fails the pull request when the classification itself fails, so an invalid release entry cannot reach `main`.
 - If the diff cannot be computed (for example a fork pull request whose head commit was not fetched), the classifier falls back to the full matrix.
 
@@ -56,7 +57,7 @@ A release pull request keeps the fast path after `main` is merged back into `dev
 
 一个 tag 同时发布三个产品：全量 `navop`、独立 `navop-shell`、独立 `navop-data`。三个 app crate 的 `[package].version` 必须与 `navop_app` 完全一致（`env!("CARGO_PKG_VERSION")` 编译进各自二进制，feed 比较依赖它）。
 
-- **矩阵**：`release.yml` 的 `Resolve platform matrix` 步骤为三个产品各生成条目，字段携带 `product`（cargo 包名）、`binary`、`archive`（`{binary}-{target}` 自更新资产名）、`bundle_name`（macOS .app 目录名）、`portable_marker`。全量 6 平台，独立产品各 4 平台（无 linux-arm64 / win32）。
+- **矩阵**：`release.yml` 的 `Resolve platform matrix` 步骤按平台生成 6 个条目，每个条目只启动一个 runner；`products` 是空格分隔的 cargo 包名列表，四个主平台为 `navop navop-shell navop-data`，linux-arm64 / win32 仅 `navop`。runner 内按产品依次调用 Cargo，共享 target、sccache 和相同编译单元，但不合并三个产品的 features；各产品保持独立依赖裁剪，之后按产品循环打包。全量与独立打包步骤分别由精确的 `has_full` / `has_standalone` 布尔矩阵字段控制。
 - **`products` 输入**：`all`（默认）= 全量 + 两独立产品；`full` = 仅全量；`standalone` = 仅独立产品（选 linux-arm64/windows-x86 平台时会显式报错，因为独立产品不覆盖这两个平台）。
 - **产物命名**：公开安装包统一 `{product}-{version}-{public_label}`（如 `navop-shell-0.23.0-macos-arm64.dmg`、`navop-data-0.23.0-windows-x64.msi`）；自更新器直连的 updater 资产为 `{binary}-{target}.tar.gz|.zip`。独立产品不做 deb/rpm/AppImage/GPU stack。
 - **更新清单（6 份 = 3 产品 × 2 通道）**：全量 `updates/latest.json`（stable）/ `updates/beta/latest.json`（beta）；navop-shell `updates/navop-shell/shell/[beta/]latest.json`；navop-data `updates/navop-data/data/[beta/]latest.json`。键位与 `crates/app_kit/src/update/config.rs` 的 `feed_url()` 推导一致，schema 相同、共用同一份 release_notes。

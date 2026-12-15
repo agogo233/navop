@@ -120,7 +120,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
 dependencies = [
  "crypto-common 0.1.7",
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -450,6 +450,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "core-foundation 0.10.1",
  "dirs 6.0.0",
  "domain_api",
  "flate2",
@@ -457,7 +458,9 @@ dependencies = [
  "gpui-component",
  "gpui-fast",
  "image",
+ "mac-usernotifications",
  "mcp_host",
+ "notify-rust",
  "one-assets",
  "one-core",
  "public_mcp",
@@ -1344,7 +1347,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -1363,7 +1366,7 @@ version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -2698,7 +2701,7 @@ version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "rand_core 0.6.4",
  "typenum",
 ]
@@ -3126,6 +3129,7 @@ dependencies = [
  "gpui-fast",
  "gpui-pre-sum-tree",
  "image",
+ "jiff 1.0.3",
  "json5",
  "lsp-types",
  "once_cell",
@@ -4453,6 +4457,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4763,16 +4777,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "generic-array"
-version = "1.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "337d46834ee672ab3e48caca2cb0c78cc174fb12b3a68d0d88f99a0519a5e36e"
-dependencies = [
- "rustversion",
- "typenum",
-]
-
-[[package]]
 name = "gethostname"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5014,9 +5018,9 @@ dependencies = [
 
 [[package]]
 name = "gloo-timers"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "482ce8a491a501da4cd806bd190275363d674f2845005c6ddbd5d3e1dd54495d"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -5073,7 +5077,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.9.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=36266413cd4f73e6b1d43e03f94e927b61b2bb9e#36266413cd4f73e6b1d43e03f94e927b61b2bb9e"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=6280be264e85150ca0ea98899e9c8aa10ab65a8e#6280be264e85150ca0ea98899e9c8aa10ab65a8e"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5114,7 +5118,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.9.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=36266413cd4f73e6b1d43e03f94e927b61b2bb9e#36266413cd4f73e6b1d43e03f94e927b61b2bb9e"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=6280be264e85150ca0ea98899e9c8aa10ab65a8e#6280be264e85150ca0ea98899e9c8aa10ab65a8e"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5132,7 +5136,7 @@ dependencies = [
  "log",
  "lsp-types",
  "markdown",
- "notify 8.2.0",
+ "notify 8.2.2",
  "num-traits",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -5167,7 +5171,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.9.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=36266413cd4f73e6b1d43e03f94e927b61b2bb9e#36266413cd4f73e6b1d43e03f94e927b61b2bb9e"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=6280be264e85150ca0ea98899e9c8aa10ab65a8e#6280be264e85150ca0ea98899e9c8aa10ab65a8e"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -5500,7 +5504,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit"
 version = "0.9.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=36266413cd4f73e6b1d43e03f94e927b61b2bb9e#36266413cd4f73e6b1d43e03f94e927b61b2bb9e"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=6280be264e85150ca0ea98899e9c8aa10ab65a8e#6280be264e85150ca0ea98899e9c8aa10ab65a8e"
 dependencies = [
  "gpui-base",
  "gpui-pre",
@@ -5512,7 +5516,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.9.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=36266413cd4f73e6b1d43e03f94e927b61b2bb9e#36266413cd4f73e6b1d43e03f94e927b61b2bb9e"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=6280be264e85150ca0ea98899e9c8aa10ab65a8e#6280be264e85150ca0ea98899e9c8aa10ab65a8e"
 dependencies = [
  "anyhow",
  "gpui-fast",
@@ -5643,7 +5647,7 @@ dependencies = [
 [[package]]
 name = "gpui-webview"
 version = "0.9.0"
-source = "git+https://github.com/feigeCode/gpui-kit?rev=36266413cd4f73e6b1d43e03f94e927b61b2bb9e#36266413cd4f73e6b1d43e03f94e927b61b2bb9e"
+source = "git+https://github.com/feigeCode/gpui-kit?rev=6280be264e85150ca0ea98899e9c8aa10ab65a8e#6280be264e85150ca0ea98899e9c8aa10ab65a8e"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -6523,7 +6527,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding 0.3.3",
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -6749,13 +6753,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
- "jiff-tzdb-platform",
+ "jiff-core 0.1.1",
+ "jiff-static 0.2.38",
+ "jiff-tzdb-platform 0.1.3",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+dependencies = [
+ "jiff-core 1.0.2",
+ "jiff-static 1.0.3",
+ "jiff-tzdb-platform 1.0.0",
+ "js-sys",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -6770,15 +6792,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+dependencies = [
+ "jiff-core 1.0.2",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.7",
 ]
 
 [[package]]
@@ -6788,12 +6831,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa8377070c6bae868759445e5a77f66d84f0b72f3a054bfb00e6d038b8282da7"
 
 [[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
 name = "jiff-tzdb-platform"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
 dependencies = [
- "jiff-tzdb",
+ "jiff-tzdb 0.1.9",
+]
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb 1.0.0",
 ]
 
 [[package]]
@@ -6882,9 +6940,9 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.106"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -6916,6 +6974,7 @@ version = "0.15.2"
 dependencies = [
  "gpui-component",
  "gpui-fast",
+ "nsh-platform-gpui",
  "one-core",
  "ropey 2.0.0-beta.1",
  "rust-i18n",
@@ -7419,9 +7478,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.34"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 dependencies = [
  "serde_core",
 ]
@@ -7484,9 +7543,9 @@ dependencies = [
 
 [[package]]
 name = "lyon_algorithms"
-version = "1.0.21"
+version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdfa8785f95e57914ddb35e3b59994aeba6f5e79e9cfd03da1c269f010f36009"
+checksum = "f3a6b9d4e8b48acd531fbf1241ad9b270df6e60b6b92bdea1469f4f40899d805"
 dependencies = [
  "lyon_path",
  "num-traits",
@@ -7515,9 +7574,9 @@ dependencies = [
 
 [[package]]
 name = "lyon_tessellation"
-version = "1.0.22"
+version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43b8dcf906637ecef61b3c0740c7a4e7f27caeb31257cfac0cc579ce15be6005"
+checksum = "fd4872650e70dc907dd4f7ebc449d7d657a0d2658e423b2e724970870bbbf75b"
 dependencies = [
  "float_next_after",
  "lyon_path",
@@ -7552,6 +7611,24 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "mac-usernotifications"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08adbb1b9e11709f9ce628dd7471208e5dd3ad35a245dbc81e59a36dce3f3780"
+dependencies = [
+ "block2 0.6.2",
+ "futures-channel",
+ "futures-lite",
+ "futures-timer",
+ "log",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8275,7 +8352,7 @@ dependencies = [
 
 [[package]]
 name = "navop"
-version = "0.23.3"
+version = "0.28.1-beta.1"
 dependencies = [
  "anyhow",
  "data_domain",
@@ -8288,7 +8365,7 @@ dependencies = [
 
 [[package]]
 name = "navop-data"
-version = "0.23.3"
+version = "0.28.1-beta.1"
 dependencies = [
  "anyhow",
  "data_domain",
@@ -8300,7 +8377,7 @@ dependencies = [
 
 [[package]]
 name = "navop-shell"
-version = "0.23.3"
+version = "0.28.1-beta.1"
 dependencies = [
  "anyhow",
  "domain_api",
@@ -8312,7 +8389,7 @@ dependencies = [
 
 [[package]]
 name = "navop_app"
-version = "0.23.3"
+version = "0.28.1-beta.1"
 dependencies = [
  "agent_runtime",
  "ai_chat_view",
@@ -8365,6 +8442,7 @@ dependencies = [
  "remote_desktop_view",
  "remote_file_editor",
  "rust-i18n",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -8554,6 +8632,7 @@ dependencies = [
  "notify 7.0.0",
  "one-assets",
  "one-core",
+ "one-ui",
  "palette",
  "resvg",
  "rust-i18n",
@@ -8587,20 +8666,21 @@ dependencies = [
 
 [[package]]
 name = "notify"
-version = "8.2.0"
+version = "8.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d3d07927151ff8575b7087f245456e549fea62edf0ec4e565a5ee50c8402bc3"
+checksum = "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
 dependencies = [
  "bitflags 2.13.2",
- "fsevent-sys",
  "inotify 0.11.5",
  "kqueue",
  "libc",
  "log",
  "mio",
- "notify-types 2.1.0",
+ "notify-types 2.3.1",
+ "objc2-core-foundation",
+ "objc2-core-services",
  "walkdir",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8612,6 +8692,7 @@ dependencies = [
  "futures-lite",
  "log",
  "mac-notification-sys",
+ "mac-usernotifications",
  "serde",
  "tauri-winrt-notification",
  "zbus",
@@ -8628,9 +8709,9 @@ dependencies = [
 
 [[package]]
 name = "notify-types"
-version = "2.1.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42b8cfee0e339a0337359f3c88165702ac6e600dc01c0cc9579a92d62b08477a"
+checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -9003,7 +9084,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 1.3.1",
+ "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9135,7 +9216,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "dispatch2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -9172,6 +9255,26 @@ checksum = "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-core-location"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-core-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -9354,6 +9457,7 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-core-location",
  "objc2-foundation 0.3.2",
 ]
 
@@ -9482,6 +9586,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "smallvec",
+ "ssh-key",
  "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
@@ -9503,6 +9608,7 @@ dependencies = [
  "chrono",
  "gpui-component",
  "gpui-fast",
+ "jiff 1.0.3",
  "json5",
  "lsp-types",
  "one-assets",
@@ -9750,7 +9856,7 @@ dependencies = [
 [[package]]
 name = "pageant"
 version = "0.2.5"
-source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.1-navop.1#11ce6b2ca570a374af356b5ac901db0f156ddea1"
+source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.4-navop.1#2be18d4265a127e59e428a0bda01b873597d3c77"
 dependencies = [
  "base16ct",
  "byteorder",
@@ -10458,6 +10564,7 @@ version = "0.15.2"
 dependencies = [
  "anyhow",
  "one-core",
+ "sftp_transfer",
  "ssh",
  "tokio",
 ]
@@ -11043,7 +11150,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls 0.23.45",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -11081,7 +11188,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -11570,6 +11677,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "connection_tunnel",
  "futures",
  "one-core",
  "redis",
@@ -11791,6 +11899,7 @@ dependencies = [
  "futures",
  "gpui-component",
  "gpui-fast",
+ "notes",
  "notify 7.0.0",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -11798,6 +11907,8 @@ dependencies = [
  "process-util",
  "raw-window-handle",
  "rust-i18n",
+ "serde_json",
+ "serde_yaml",
  "sftp",
  "smol",
  "tokio",
@@ -11811,6 +11922,7 @@ dependencies = [
  "anyhow",
  "gpui-component",
  "gpui-fast",
+ "image",
  "one-core",
  "rust-i18n",
  "sftp",
@@ -12084,6 +12196,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sftp",
+ "sftp_transfer",
  "ssh",
  "tempfile",
  "tokio",
@@ -12108,8 +12221,8 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.65.1"
-source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.1-navop.1#11ce6b2ca570a374af356b5ac901db0f156ddea1"
+version = "0.65.4"
+source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.4-navop.1#2be18d4265a127e59e428a0bda01b873597d3c77"
 dependencies = [
  "aes 0.9.3",
  "aws-lc-rs",
@@ -12132,7 +12245,6 @@ dependencies = [
  "enum_dispatch",
  "flate2",
  "futures",
- "generic-array 1.4.5",
  "getrandom 0.4.3",
  "ghash 0.6.0",
  "hex-literal",
@@ -12179,7 +12291,7 @@ dependencies = [
 [[package]]
 name = "russh-cryptovec"
 version = "0.62.0"
-source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.1-navop.1#11ce6b2ca570a374af356b5ac901db0f156ddea1"
+source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.4-navop.1#2be18d4265a127e59e428a0bda01b873597d3c77"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -12189,15 +12301,15 @@ dependencies = [
 
 [[package]]
 name = "russh-sftp"
-version = "3.0.1"
+version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bb17f72aba4314656b359ffba72c68dcbd70ed9e97497898b75498fe7198042"
+checksum = "5b8067d56cde438de09db20be974be92118b85d671c7f50ea3b37cf9011760f0"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
- "chrono",
  "dashmap 6.2.1",
  "gloo-timers",
+ "jiff 1.0.3",
  "log",
  "serde",
  "serde_bytes",
@@ -12210,12 +12322,12 @@ dependencies = [
 [[package]]
 name = "russh-util"
 version = "0.52.0"
-source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.1-navop.1#11ce6b2ca570a374af356b5ac901db0f156ddea1"
+source = "git+https://github.com/feigeCode/russh.git?tag=v0.65.4-navop.1#2be18d4265a127e59e428a0bda01b873597d3c77"
 dependencies = [
- "chrono",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-time",
 ]
 
 [[package]]
@@ -12682,6 +12794,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "rand 0.10.3",
+ "russh",
+ "sftp",
+ "ssh",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "screencapturekit"
 version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12833,7 +12960,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -12951,7 +13078,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.2",
- "jiff",
+ "jiff 0.2.38",
  "schemars 0.9.0",
  "schemars 1.2.2",
  "serde_core",
@@ -13032,6 +13159,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "rand 0.10.3",
  "russh",
  "russh-sftp",
  "rust-i18n",
@@ -13054,6 +13182,7 @@ dependencies = [
  "ftp",
  "gpui-fast",
  "one-core",
+ "scp",
  "serde_json",
  "sftp",
  "ssh",
@@ -13076,6 +13205,7 @@ dependencies = [
  "one-assets",
  "one-core",
  "one-ui",
+ "otp",
  "remote_file_editor",
  "remote_image_preview",
  "rust-i18n",
@@ -13566,10 +13696,14 @@ dependencies = [
 name = "ssh"
 version = "0.15.2"
 dependencies = [
+ "aes 0.8.4",
  "anyhow",
+ "argon2 0.5.3",
  "async-trait",
  "base64 0.22.1",
+ "cbc 0.1.2",
  "dirs 6.0.0",
+ "hex",
  "hmac 0.12.1",
  "otp",
  "rand 0.10.3",
@@ -13578,6 +13712,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-socks",
@@ -13661,6 +13796,7 @@ dependencies = [
  "qrcode",
  "rqrr",
  "rust-i18n",
+ "sftp_transfer",
  "ssh",
  "tempfile",
  "terminal",
@@ -14181,9 +14317,11 @@ dependencies = [
  "futures",
  "gpui-fast",
  "libc",
+ "miow",
  "modem-transfer",
  "one-core",
  "otp",
+ "piper",
  "plist",
  "polling",
  "process-util",
@@ -14191,6 +14329,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serialport",
+ "sftp_transfer",
  "shell-words",
  "ssh",
  "tempfile",
@@ -14199,6 +14338,7 @@ dependencies = [
  "tracing",
  "uuid",
  "windows 0.61.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -14219,6 +14359,7 @@ dependencies = [
  "one-assets",
  "one-core",
  "one-ui",
+ "otp",
  "palette",
  "public_mcp",
  "regex",
@@ -15460,12 +15601,11 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bb54f33acc68fd454578d9820b0bde1a1a3d17aa17bb7b6595806d02886d409"
+checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
 dependencies = [
  "cfg-if",
- "once_cell",
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
@@ -15473,9 +15613,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.79"
+version = "0.4.80"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cbab34de2d982e9b48e18d216d04c4a6f641066ff19ffb699980f591ee3610e"
+checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
 dependencies = [
  "js-sys",
  "tokio",
@@ -15484,9 +15624,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e29d0c35b16e224a7eeb5cd2d25e3e1968fbd65604117b44d3b789d00ee8535"
+checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -15494,9 +15634,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f501a8bc3719dba86ef8ae4728879c08001bea749eb1333ac5b91e040e2a6b7"
+checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -15507,9 +15647,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.129"
+version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
+checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
@@ -16062,9 +16202,9 @@ dependencies = [
 
 [[package]]
 name = "web-sys"
-version = "0.3.106"
+version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88261b9deccee56594c11a3460c462c41f58d148598fe70ad77070126a68aba4"
+checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -17358,6 +17498,31 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "x11_component"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "ed25519-dalek 2.2.0",
+ "fs2",
+ "hex",
+ "libc",
+ "libloading",
+ "process-util",
+ "rand 0.8.8",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "x11_forwarding",
+ "zip 2.4.2",
 ]
 
 [[package]]

@@ -8,7 +8,7 @@
 //! DB 操作为同步、低频(每轮结束保存一次 / 切换会话时读取一次)、载荷小,直接在
 //! 调用线程执行,沿用项目既有的同步 Repository 调用风格。
 
-use agent_runtime::{AcpSessionRef, HistoryItem, Session, SessionSnapshot};
+use agent_runtime::{AcpSessionRef, HistoryItem, Session, SessionHost, SessionSnapshot};
 use one_core::{
     llm::chat_history::{AgentSessionRepository, ChatMessage, MessageRepository},
     storage::GlobalStorageState,
@@ -28,10 +28,26 @@ const MAX_TITLE_CHARS: usize = 40;
 /// 否则写本次传入的当前工作区。之后无论外壳切到哪个工作区，该会话都留在
 /// 首次落盘时的工作区（侧栏分组与底部新建对话下拉都以此为准）。
 /// 不需要归属时传 `None`。
+#[cfg(test)]
 pub fn save_session_with_workspace(
     cx: &App,
     session: &Session,
     workspace_root: Option<&str>,
+) -> Option<(String, i64)> {
+    save_session_with_context(cx, session, workspace_root, None, true)
+}
+
+/// 带工作区与 SSH 主机归属定格的保存。
+///
+/// `mark_active` 区分「真有过动静」与「只是点开看一眼」：只有前者才把侧栏时间
+/// 顶到当前（发送消息 / 一轮结束）。切会话、存草稿、被动补写归属这类**被动**
+/// 落盘传 `false`，否则点一下会话它就排到列表最前面去了。
+pub fn save_session_with_context(
+    cx: &App,
+    session: &Session,
+    workspace_root: Option<&str>,
+    host: Option<SessionHost>,
+    mark_active: bool,
 ) -> Option<(String, i64)> {
     let mut snapshot = session.snapshot();
     if snapshot.history.is_empty() {
@@ -42,12 +58,21 @@ pub fn save_session_with_workspace(
     {
         snapshot.workspace_root = Some(root);
     }
+    if snapshot.host.is_none() {
+        snapshot.host = load_snapshot(cx, &snapshot.id.to_string())
+            .and_then(|saved| saved.host)
+            .or(host);
+    }
     let title = derive_title(&snapshot);
     let snapshot_json = serde_json::to_string(&snapshot).ok()?;
     let repo = agent_session_repository(cx)?;
-    let saved = repo
-        .save_snapshot(&snapshot.id.to_string(), &title, &snapshot_json)
-        .ok()?;
+    let uid = snapshot.id.to_string();
+    let saved = if mark_active {
+        repo.save_snapshot(&uid, &title, &snapshot_json).ok()?
+    } else {
+        repo.save_snapshot_preserving_updated_at(&uid, &title, &snapshot_json)
+            .ok()?
+    };
     Some((saved.title, saved.updated_at))
 }
 
@@ -133,7 +158,7 @@ fn agent_usage_repository(cx: &App) -> Option<std::sync::Arc<one_core::llm::Agen
 
 /// 保存一条**由外部 agent 承载**的会话（ACP）。
 ///
-/// 与 [`save_session_with_workspace`] 的关键差别：历史在外部 agent 那边，本地
+/// 与 [`save_session_with_context`] 的关键差别：历史在外部 agent 那边，本地
 /// `history` 就是空的，所以这里**不**按「空历史就跳过」处理——按那条规则走，
 /// ACP 会话永远进不了侧栏（用户在会话列表里看不到自己刚聊过的一切）。
 /// 本地只存「这个会话指向哪个 agent 的哪条协议会话」加一个可读标题。
@@ -145,11 +170,25 @@ fn agent_usage_repository(cx: &App) -> Option<std::sync::Arc<one_core::llm::Agen
 /// `mark_active` 区分「真有过动静」与「只是点开看一眼」：只有前者才把侧栏时间
 /// 顶到当前（发送消息 / 一轮结束）。打开历史会话、接上 agent 这类**被动**落盘
 /// 传 `false`，否则点一下会话就会把它排到列表最前面。
+#[cfg(test)]
 pub fn save_acp_session(
     cx: &App,
     uid: &str,
     title: &str,
     workspace_root: Option<&str>,
+    acp: AcpSessionRef,
+    mark_active: bool,
+) -> Option<(String, i64)> {
+    save_acp_session_with_context(cx, uid, title, workspace_root, None, acp, mark_active)
+}
+
+/// 保存 ACP 会话，并允许外壳首次写入固定的工作区与主机归属。
+pub fn save_acp_session_with_context(
+    cx: &App,
+    uid: &str,
+    title: &str,
+    workspace_root: Option<&str>,
+    host: Option<SessionHost>,
     acp: AcpSessionRef,
     mark_active: bool,
 ) -> Option<(String, i64)> {
@@ -164,19 +203,35 @@ pub fn save_acp_session(
     {
         snapshot.workspace_root = Some(root);
     }
+    if snapshot.host.is_none() {
+        snapshot.host = host;
+    }
     let title = match title.trim() {
         "" => derive_title(&snapshot),
         text => truncate_title(text),
     };
     let snapshot_json = serde_json::to_string(&snapshot).ok()?;
     let repo = agent_session_repository(cx)?;
-    let saved = repo.save_snapshot(uid, &title, &snapshot_json).ok()?;
+    let mut saved = if mark_active {
+        repo.save_snapshot(uid, &title, &snapshot_json).ok()?
+    } else {
+        // 被动落盘也不许提时间：内容会变（上下文占用、首次归属），但「点开看一眼」
+        // 不是活跃，侧栏不该因此把它顶到最前面。
+        repo.save_snapshot_preserving_updated_at(uid, &title, &snapshot_json)
+            .ok()?
+    };
     // 外部会话的快照内容几乎不变（地址一存就定），仓储层会跳过写入，更新时间就会
     // 永远停在首次落盘那一刻；而列表按时间倒序排，刚聊过的对话反而沉到底部。
     // 但只有「真有过动静」（发送消息 / 一轮结束）才该提时间：点开一条历史会话
     // 只是看一眼，不是活跃，不能因此把它顶到列表最前面。
     if mark_active && let Ok(Some(row)) = repo.get_by_uid(uid) {
         let _ = repo.update(&row);
+        // `update` 会把 updated_at 顶到当前，这里必须返回更新后的行：跨秒时返回
+        // 旧时间会让调用方以为「同一轮对话再次活跃」没有生效（Windows CI 上
+        // `save_snapshot` 与 `update` 跨秒即触发）。
+        if let Ok(Some(refreshed)) = repo.get_by_uid(uid) {
+            saved = refreshed;
+        }
     }
     Some((saved.title, saved.updated_at))
 }
@@ -191,6 +246,7 @@ fn empty_snapshot(uid: &str) -> SessionSnapshot {
         system_instruction: None,
         skills: agent_runtime::SkillContext::new(),
         workspace_root: None,
+        host: None,
         draft: None,
         context_tokens: None,
         acp: None,
@@ -252,7 +308,7 @@ fn message_repository(cx: &App) -> Option<std::sync::Arc<MessageRepository>> {
 
 fn list_summaries_by_archived(cx: &App, archived: bool) -> Vec<SessionSummary> {
     // 只取摘要行：`snapshot_json` 本体（实测本机未归档 356 行合计 76.8MB、单条
-    // 最大 19.2MB）不再进入进程内存，工作区归属与外部 agent 来源这两个来自快照的
+    // 最大 19.2MB）不再进入进程内存，工作区、主机与外部 agent 来源这些快照摘要
     // 字段由 SQL 层的 `json_extract` 直接给出。
     //
     // 这里以前是把整列快照读上来、再逐行整体反序列化两次（一次取 workspace_root、
@@ -263,8 +319,13 @@ fn list_summaries_by_archived(cx: &App, archived: bool) -> Vec<SessionSummary> {
         .unwrap_or_default()
         .into_iter()
         .map(|row| {
+            let host = row.host_id.filter(|id| !id.trim().is_empty()).map(|id| {
+                let name = row.host_name.unwrap_or_else(|| id.clone());
+                SessionHost { id, name }
+            });
             SessionSummary::new(row.uid, row.title, row.updated_at)
                 .with_workspace_root(snapshot_workspace_root(row.workspace_root))
+                .with_host(host)
                 .with_external_agent(external_agent_label(row.acp_agent_id))
         })
         .collect()
@@ -392,6 +453,7 @@ mod tests {
             system_instruction: None,
             skills: agent_runtime::SkillContext::new(),
             workspace_root: None,
+            host: None,
             draft: None,
             context_tokens: None,
             acp: None,
@@ -515,11 +577,99 @@ mod tests {
             system_instruction: None,
             skills: agent_runtime::SkillContext::new(),
             workspace_root: None,
+            host: None,
             draft: None,
             context_tokens: None,
             acp: None,
         };
         assert_eq!(derive_title(&snap), "新 Agent 会话");
+    }
+
+    #[gpui::test]
+    fn host_association_round_trips_and_appears_in_summaries(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState {
+                storage: test_storage(),
+            });
+        });
+        let session = test_session();
+        session.record_user_input("检查生产主机负载");
+        let host = agent_runtime::SessionHost {
+            id: "ssh-42".into(),
+            name: "生产 API 主机".into(),
+        };
+
+        cx.update(|cx| save_session_with_context(cx, &session, None, Some(host.clone()), true))
+            .expect("保存带主机的会话");
+        cx.update(|cx| {
+            save_session_with_context(
+                cx,
+                &session,
+                None,
+                Some(agent_runtime::SessionHost {
+                    id: "ssh-99".into(),
+                    name: "另一台主机".into(),
+                }),
+                true,
+            )
+        })
+        .expect("重复保存不得漂移主机归属");
+
+        let summaries = cx.update(|cx| list_summaries(cx));
+        assert_eq!(Some(&host), summaries[0].host.as_ref());
+        let snapshot = cx
+            .update(|cx| load_snapshot(cx, "sess_persist"))
+            .expect("读回快照");
+        assert_eq!(Some(host), snapshot.host);
+    }
+
+    #[gpui::test]
+    fn acp_host_association_round_trips_and_does_not_drift(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState {
+                storage: test_storage(),
+            });
+        });
+        let host = agent_runtime::SessionHost {
+            id: "ssh-7".into(),
+            name: "生产 SSH".into(),
+        };
+        cx.update(|cx| {
+            save_acp_session_with_context(
+                cx,
+                "sess_acp_host",
+                "检查生产服务",
+                None,
+                Some(host.clone()),
+                acp_ref("agent-1", "acp-1"),
+                true,
+            )
+        })
+        .expect("保存带主机的 ACP 会话");
+        cx.update(|cx| {
+            save_acp_session_with_context(
+                cx,
+                "sess_acp_host",
+                "检查生产服务",
+                None,
+                Some(agent_runtime::SessionHost {
+                    id: "ssh-8".into(),
+                    name: "当前另一台主机".into(),
+                }),
+                acp_ref("agent-1", "acp-2"),
+                true,
+            )
+        })
+        .expect("再次保存 ACP 会话");
+
+        let snapshot = cx
+            .update(|cx| load_snapshot(cx, "sess_acp_host"))
+            .expect("读回 ACP 快照");
+        assert_eq!(Some(host.clone()), snapshot.host);
+        assert_eq!(
+            Some(&host),
+            cx.update(|cx| list_summaries(cx))[0].host.as_ref()
+        );
     }
 
     #[gpui::test]
@@ -847,6 +997,91 @@ mod tests {
             first, summaries[0].updated_at,
             "点开看一眼不应把会话排到列表最前面"
         );
+    }
+
+    /// 被动落盘时**内容确实会变**（点开历史会话会补写首次工作区归属、草稿、上下文
+    /// 占用），只比对内容相等是拦不住的 —— 必须整条链都不提时间。
+    #[gpui::test]
+    fn passively_saving_changed_acp_content_keeps_sidebar_time(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState {
+                storage: test_storage(),
+            });
+        });
+        let uid = "sess_acp";
+        let first = cx
+            .update(|cx| {
+                save_acp_session(cx, uid, "第一句话", None, acp_ref("agent-1", "acp-1"), true)
+            })
+            .expect("首次保存")
+            .1;
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // 首次带上工作区归属：快照内容真的变了。
+        cx.update(|cx| {
+            save_acp_session(
+                cx,
+                uid,
+                "第一句话",
+                Some("/tmp/navop-ws"),
+                acp_ref("agent-1", "acp-1"),
+                false,
+            )
+        })
+        .expect("被动补写归属");
+
+        let summaries = cx.update(|cx| list_summaries(cx));
+        assert_eq!(
+            first, summaries[0].updated_at,
+            "被动落盘即使内容变化，也不能把会话顶到列表最前面"
+        );
+        let saved = cx
+            .update(|cx| load_snapshot(cx, uid))
+            .expect("被动保存的内容仍要写进快照");
+        assert_eq!(
+            Some("/tmp/navop-ws".to_string()),
+            saved.workspace_root,
+            "内容照写，只是不动时间"
+        );
+    }
+
+    /// 本地会话同理：切会话 / 点开历史会话都会把草稿与上下文占用写回快照。
+    /// 这条链上任何一次「内容变了就提时间」都会让用户看到点一下就重排。
+    #[gpui::test]
+    fn passively_saving_changed_local_content_keeps_sidebar_time(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(GlobalStorageState {
+                storage: test_storage(),
+            });
+        });
+        let session = test_session();
+        session.record_user_input("先问一句");
+        let first = cx
+            .update(|cx| save_session_with_context(cx, &session, None, None, true))
+            .expect("初次保存")
+            .1;
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // 点开看一眼：草稿与上下文占用被写回快照，内容确实不同了。
+        session.set_draft(Some("还没发出去的草稿".to_string()));
+        session.set_context_tokens(Some(12_345));
+        cx.update(|cx| save_session_with_context(cx, &session, None, None, false))
+            .expect("被动保存");
+
+        let summaries = cx.update(|cx| list_summaries(cx));
+        assert_eq!(
+            first, summaries[0].updated_at,
+            "被动落盘不得改动侧栏时间（否则点一下就重排）"
+        );
+        let saved = cx
+            .update(|cx| load_snapshot(cx, "sess_persist"))
+            .expect("读回快照");
+        assert_eq!(
+            Some("还没发出去的草稿".to_string()),
+            saved.draft,
+            "草稿仍要落盘，只是不提时间"
+        );
+        assert_eq!(Some(12_345), saved.context_tokens);
     }
 
     /// 历史数据里存在 `snapshot_json` 为空串 / 非合法 JSON 的行（早期 chat 会话）。

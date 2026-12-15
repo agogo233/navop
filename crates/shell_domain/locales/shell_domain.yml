@@ -231,6 +231,10 @@ Settings:
       en: Monospace font used by terminal views.
       zh-CN: 终端使用的等宽字体。
       zh-HK: 終端使用的等寬字體。
+    font_family_missing:
+      en: " (not installed)"
+      zh-CN: （未安装）
+      zh-HK: （未安裝）
     font_size:
       en: Font Size
       zh-CN: 字号
@@ -239,6 +243,14 @@ Settings:
       en: Terminal font size, between 8 and 32.
       zh-CN: 终端字体大小，范围 8–32。
       zh-HK: 終端字體大小，範圍 8–32。
+    line_height_scale:
+      en: Line Height
+      zh-CN: 行高
+      zh-HK: 行高
+    line_height_scale_description:
+      en: Line height multiplier between 1.0 and 2.5. The default is 1.4; larger values add more spacing.
+      zh-CN: 行高相对字号的倍率，范围 1.0–2.5。默认 1.4，数值越大行距越宽。
+      zh-HK: 行高相對於字號的倍率，範圍 1.0–2.5。預設 1.4，數值越大行距越寬。
     scrollback_lines:
       en: Scrollback Lines
       zh-CN: 回滚行数
@@ -263,6 +275,283 @@ Settings:
       en: Suggest previous commands while typing in the terminal.
       zh-CN: 输入命令时显示历史命令建议。
       zh-HK: 輸入指令時顯示歷史指令建議。
+    desktop_notification_group:
+      en: System Notifications
+      zh-CN: 系统通知
+      zh-HK: 系統通知
+    desktop_notification_mode:
+      en: System Notification Trigger
+      zh-CN: 系统通知时机
+      zh-HK: 系統通知時機
+    desktop_notification_mode_description:
+      en: Choose when terminal notifications (OSC 9 / OSC 777, such as CLI approval or completion alerts) show a system notification.
+      zh-CN: 选择终端通知（OSC 9 / OSC 777，如 CLI 审批与任务完成提示）弹出系统通知的时机。
+      zh-HK: 選擇終端通知（OSC 9 / OSC 777，如 CLI 審批與任務完成提示）彈出系統通知的時機。
+    desktop_notification_unfocused_or_inactive_tab:
+      en: When unfocused or in another tab
+      zh-CN: 窗口未聚焦或非当前标签页时通知
+      zh-HK: 視窗未聚焦或非目前標籤頁時通知
+    desktop_notification_unfocused_window_only:
+      en: Only when window is unfocused
+      zh-CN: 仅窗口未聚焦时通知
+      zh-HK: 僅視窗未聚焦時通知
+    desktop_notification_always:
+      en: Always notify
+      zh-CN: 总是通知
+      zh-HK: 總是通知
+    desktop_notification_off:
+      en: Off
+      zh-CN: 关闭系统通知
+      zh-HK: 關閉系統通知
+    desktop_notification_duration:
+      en: Notification Duration
+      zh-CN: 通知停留时长
+      zh-HK: 通知停留時長
+    desktop_notification_duration_description:
+      en: Choose how long the notification stays on screen (Windows and Linux); macOS decides the duration itself.
+      zh-CN: 选择系统通知在屏幕上的停留时长（Windows 与 Linux 生效；macOS 由系统决定）。
+      zh-HK: 選擇系統通知在螢幕上的停留時長（Windows 與 Linux 生效；macOS 由系統決定）。
+    desktop_notification_duration_long:
+      en: Long (~25s)
+      zh-CN: 较长停留（约 25 秒）
+      zh-HK: 較長停留（約 25 秒）
+    desktop_notification_duration_short:
+      en: Short (~5s)
+      zh-CN: 短暂提示（约 5 秒）
+      zh-HK: 短暫提示（約 5 秒）
+    desktop_notification_sound:
+      en: Notification Sound
+      zh-CN: 通知提示音
+      zh-HK: 通知提示音
+    desktop_notification_sound_description:
+      en: Play the system notification sound (Windows and macOS); on Linux the notification daemon decides.
+      zh-CN: 弹出系统通知时播放系统提示音（Windows 与 macOS 生效；Linux 由通知守护程序决定）。
+      zh-HK: 彈出系統通知時播放系統提示音（Windows 與 macOS 生效；Linux 由通知守護程序決定）。
+    desktop_notification_test:
+      en: Test Notification
+      zh-CN: 测试系统通知
+      zh-HK: 測試系統通知
+    desktop_notification_test_description:
+      en: Send a sample system notification right away to verify notification permission, focus mode, duration, and sound.
+      zh-CN: 立即发送一条示例系统通知，用于验证系统通知权限、专注模式、停留时长与提示音。
+      zh-HK: 立即傳送一條範例系統通知，用於驗證系統通知權限、專注模式、停留時長與提示音。
+    desktop_notification_test_button:
+      en: Send Test Notification
+      zh-CN: 发送测试通知
+      zh-HK: 傳送測試通知
+    desktop_notification_permission_denied_title:
+      en: Notification Permission Denied
+      zh-CN: 通知权限已被拒绝
+      zh-HK: 通知權限已被拒絕
+    desktop_notification_permission_denied_body:
+      en: macOS is not allowed to show Navop notifications, so the test notification was dropped silently. Enable notifications for Navop in System Settings → Notifications.
+      zh-CN: macOS 没有允许 Navop 发送通知，测试通知被系统静默丢弃。请在「系统设置 → 通知」中允许 Navop 的通知。
+      zh-HK: macOS 沒有允許 Navop 傳送通知，測試通知被系統靜默丟棄。請在「系統設定 → 通知」中允許 Navop 的通知。
+    desktop_notification_permission_denied_open_settings:
+      en: Open Notification Settings
+      zh-CN: 打开通知设置
+      zh-HK: 開啟通知設定
+    desktop_notification_codex_tip_title:
+      en: "Tip: Using Codex CLI?"
+      zh-CN: "提示：在终端中使用 Codex CLI？"
+      zh-HK: "提示：在終端中使用 Codex CLI？"
+    desktop_notification_codex_tip_desc:
+      en: "Codex CLI needs OSC 9 notifications enabled in ~/.codex/config.toml to trigger terminal alerts:"
+      zh-CN: "Codex CLI 需要在 ~/.codex/config.toml 中启用 OSC 9 通知，才能触发标签页提醒与系统通知："
+      zh-HK: "Codex CLI 需要在 ~/.codex/config.toml 中啟用 OSC 9 通知，才能觸發標籤頁提醒與系統通知："
+    desktop_notification_codex_tip_copy:
+      en: Copy Config
+      zh-CN: 复制配置
+      zh-HK: 複製設定
+    desktop_notification_codex_tip_tooltip:
+      en: "Copy the Codex [tui] notification snippet to clipboard"
+      zh-CN: "复制 Codex [tui] 通知配置片段到剪贴板"
+      zh-HK: "複製 Codex [tui] 通知設定片段到剪貼簿"
+
+    appearance_group:
+      en: Appearance
+      zh-CN: 外观
+      zh-HK: 外觀
+    theme:
+      en: Terminal Theme
+      zh-CN: 终端主题
+      zh-HK: 終端主題
+    theme_description:
+      en: Color palette used by terminal views. Sidebar changes only apply to the current session.
+      zh-CN: 终端使用的配色；侧边栏里改只对当前会话生效。
+      zh-HK: 終端使用的配色；側邊欄裡改只對目前工作階段生效。
+    cursor_blink:
+      en: Blinking Cursor
+      zh-CN: 光标闪烁
+      zh-HK: 游標閃爍
+    cursor_blink_description:
+      en: Blink the terminal cursor while it is idle.
+      zh-CN: 终端光标空闲时闪烁。
+      zh-HK: 終端游標閒置時閃爍。
+    selection_highlight:
+      en: Selection Highlight
+      zh-CN: 相同文本高亮
+      zh-HK: 相同文字高亮
+    selection_highlight_description:
+      en: Highlight every occurrence of the selected text in the terminal.
+      zh-CN: 选中文本时，高亮终端里所有相同的内容。
+      zh-HK: 選取文字時，高亮終端裡所有相同的內容。
+    show_line_numbers:
+      en: Line Numbers
+      zh-CN: 显示行号
+      zh-HK: 顯示行號
+    show_line_numbers_description:
+      en: Show a line number gutter next to the terminal content.
+      zh-CN: 在终端内容左侧显示行号。
+      zh-HK: 在終端內容左側顯示行號。
+    show_line_timestamps:
+      en: Line Timestamps
+      zh-CN: 显示时间戳
+      zh-HK: 顯示時間戳
+    show_line_timestamps_description:
+      en: Show when each terminal line was produced.
+      zh-CN: 显示每行输出产生的时间。
+      zh-HK: 顯示每行輸出產生的時間。
+    scrolling_group:
+      en: Scrollback and Logs
+      zh-CN: 回滚与日志
+      zh-HK: 回捲與日誌
+    auto_session_logging:
+      en: Automatic Session Logging
+      zh-CN: 自动记录会话
+      zh-HK: 自動記錄工作階段
+    auto_session_logging_description:
+      en: Write every terminal session to a log file automatically.
+      zh-CN: 自动把终端会话写入日志文件。
+      zh-HK: 自動把終端工作階段寫入日誌檔案。
+    clipboard_group:
+      en: Clipboard
+      zh-CN: 复制与粘贴
+      zh-HK: 複製與貼上
+    middle_click_paste:
+      en: Middle-click Paste
+      zh-CN: 中键粘贴
+      zh-HK: 中鍵貼上
+    middle_click_paste_description:
+      en: Paste the clipboard when the middle mouse button is clicked.
+      zh-CN: 点击鼠标中键时粘贴剪贴板内容。
+      zh-HK: 點擊滑鼠中鍵時貼上剪貼簿內容。
+    right_click_paste:
+      en: Right-click Paste
+      zh-CN: 右键粘贴
+      zh-HK: 右鍵貼上
+    right_click_paste_description:
+      en: Paste the clipboard on right click instead of opening the context menu.
+      zh-CN: 右键直接粘贴剪贴板内容，而不是弹出菜单。
+      zh-HK: 右鍵直接貼上剪貼簿內容，而不是彈出選單。
+    paste_image_upload:
+      en: Paste Image to Upload
+      zh-CN: 粘贴图片上传
+      zh-HK: 貼上圖片上傳
+    paste_image_upload_description:
+      en: Upload clipboard images to the remote host when pasting into SSH sessions.
+      zh-CN: 在 SSH 会话里粘贴图片时上传到远端主机。
+      zh-HK: 在 SSH 工作階段裡貼上圖片時上傳到遠端主機。
+    sync_path:
+      en: Sync Path with Terminal
+      zh-CN: 路径与终端同步
+      zh-HK: 路徑與終端同步
+    sync_path_description:
+      en: Follow the terminal working directory in the file panel, and the reverse.
+      zh-CN: 文件面板跟随终端当前目录，反之亦然。
+      zh-HK: 檔案面板跟隨終端目前目錄，反之亦然。
+    input_group:
+      en: Input Assist
+      zh-CN: 输入辅助
+      zh-HK: 輸入輔助
+    suggestion_popup:
+      en: Suggestion Popup
+      zh-CN: 命令建议弹层
+      zh-HK: 指令建議彈層
+    suggestion_popup_description:
+      en: Show history suggestions in a floating popup while typing.
+      zh-CN: 输入时以浮层显示历史命令建议。
+      zh-HK: 輸入時以浮層顯示歷史指令建議。
+    suggestion_popup_opacity:
+      en: Suggestion Popup Opacity
+      zh-CN: 建议弹层不透明度
+      zh-HK: 建議彈層不透明度
+    suggestion_popup_opacity_description:
+      en: Between 0.1 and 1.0.
+      zh-CN: 取值 0.1–1.0。
+      zh-HK: 取值 0.1–1.0。
+    default_encoding:
+      en: Default Terminal Encoding
+      zh-CN: 默认终端编码
+      zh-HK: 預設終端編碼
+    default_encoding_description:
+      en: Used by new SSH connections and quick connect (ssh user@host). Existing connections keep their own encoding.
+      zh-CN: 新建 SSH 连接与快速连接（ssh user@host）默认使用；已有连接在连接表单里单独设置。
+      zh-HK: 新建 SSH 連線與快速連線（ssh user@host）預設使用；已有連線在連線表單裡單獨設定。
+    record_typed_history:
+      en: Record typed commands in history
+      zh-CN: 记录键入命令到历史
+      zh-HK: 記錄鍵入命令到歷史
+    record_typed_history_description:
+      en: For devices without shell integration (bastion hosts, switches), commands are recorded after their echo appears in the terminal. Passwords typed at echo-off prompts are never echoed, so they are not recorded.
+      zh-CN: 没有 shell 集成的设备（堡垒机、交换机）靠键入内容补历史：终端回显出同一行后才记录。密码提示处于 echo off 状态不会回显，因此不会被记录。
+      zh-HK: 沒有 shell 整合的裝置（跳板機、交換器）靠鍵入內容補歷史：終端回顯出同一行後才記錄。密碼提示處於 echo off 狀態不會回顯，因此不會被記錄。
+    safety_group:
+      en: Confirmation
+      zh-CN: 危险操作确认
+      zh-HK: 危險操作確認
+    confirm_multiline_paste:
+      en: Confirm Multi-line Paste
+      zh-CN: 多行粘贴确认
+      zh-HK: 多行貼上確認
+    confirm_multiline_paste_description:
+      en: Ask before pasting content that spans multiple lines.
+      zh-CN: 粘贴多行内容前先确认。
+      zh-HK: 貼上多行內容前先確認。
+    confirm_high_risk_command:
+      en: Confirm High-risk Commands
+      zh-CN: 高危命令确认
+      zh-HK: 高危指令確認
+    confirm_high_risk_command_description:
+      en: Ask before running commands that may destroy data.
+      zh-CN: 执行可能破坏数据的命令前先确认。
+      zh-HK: 執行可能破壞資料的指令前先確認。
+    interface_group:
+      en: Interface and Keys
+      zh-CN: 界面与按键
+      zh-HK: 介面與按鍵
+    show_pane_toolbar:
+      en: Floating Pane Toolbar
+      zh-CN: 悬浮工具条
+      zh-HK: 懸浮工具列
+    show_pane_toolbar_description:
+      en: Show the floating toolbar above terminal panes.
+      zh-CN: 在终端面板上方显示悬浮工具条。
+      zh-HK: 在終端面板上方顯示懸浮工具列。
+    horizontal_split_ratio:
+      en: Default Horizontal Split Ratio
+      zh-CN: 左右分屏默认比例
+      zh-HK: 左右分割預設比例
+    horizontal_split_ratio_description:
+      en: "Default width ratio (left : right) when splitting terminal panes side by side."
+      zh-CN: 左右分屏时左侧与右侧窗格的默认宽度比例（例如 3:7）。
+      zh-HK: 左右分割時左側與右側窗格的預設寬度比例（例如 3:7）。
+    vertical_split_ratio:
+      en: Default Vertical Split Ratio
+      zh-CN: 上下分屏默认比例
+      zh-HK: 上下分割預設比例
+    vertical_split_ratio_description:
+      en: "Default height ratio (top : bottom) when splitting terminal panes vertically."
+      zh-CN: 上下分屏时上方与下方窗格的默认高度比例（例如 3:7）。
+      zh-HK: 上下分割時上方與下方窗格的預設高度比例（例如 3:7）。
+    vim_scroll_to_arrow_keys:
+      en: Wheel as Arrow Keys in vim/TUI
+      zh-CN: 滚轮映射为方向键
+      zh-HK: 滾輪對應為方向鍵
+    vim_scroll_to_arrow_keys_description:
+      en: Map the mouse wheel to arrow keys in vim and other full-screen programs.
+      zh-CN: 在 vim 等全屏程序里把鼠标滚轮映射为方向键。
+      zh-HK: 在 vim 等全螢幕程式裡把滑鼠滾輪對應為方向鍵。
 
 LocalTerminal:
   group_title:

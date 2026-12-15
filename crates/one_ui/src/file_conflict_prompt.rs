@@ -25,8 +25,31 @@ pub enum FileConflictChoice {
 
 /// 文件夹冲突里的「覆盖」是整目录替换，目标目录中独有的文件会一起消失；
 /// 它和「合并」的区别最容易被误选，因此执行前必须在同一提示框里再确认一次。
-pub fn requires_overwrite_confirmation(choice: FileConflictChoice, is_directory: bool) -> bool {
-    is_directory && choice == FileConflictChoice::Overwrite
+///
+/// `atomic_replace == false` 表示后端不能原子替换目标（覆盖过程中断可能留下
+/// 缺失或半写的目标），此时文件覆盖也必须二次确认。
+pub fn requires_overwrite_confirmation(
+    choice: FileConflictChoice,
+    is_directory: bool,
+    atomic_replace: bool,
+) -> bool {
+    choice == FileConflictChoice::Overwrite && (is_directory || !atomic_replace)
+}
+
+/// 按用户设置决定冲突提示框里默认推荐哪个动作（issue #176）。
+///
+/// 文件夹冲突默认推荐「合并」：只替换同名文件，目标目录里其它内容保留；
+/// 同名文件冲突默认推荐「覆盖」。用户关闭对应设置时不额外推荐。
+pub fn preferred_conflict_choice(
+    is_directory: bool,
+    prefer_merge_for_directories: bool,
+    prefer_overwrite_for_files: bool,
+) -> Option<FileConflictChoice> {
+    if is_directory {
+        prefer_merge_for_directories.then_some(FileConflictChoice::Merge)
+    } else {
+        prefer_overwrite_for_files.then_some(FileConflictChoice::Overwrite)
+    }
 }
 
 #[derive(Clone)]
@@ -45,6 +68,12 @@ pub struct FileConflictPromptLabels {
     pub overwrite_warning: SharedString,
     /// 已勾选「应用到所有同类冲突」时的追加提醒。
     pub overwrite_warning_apply_all: SharedString,
+    /// 文件夹冲突时「合并」与「覆盖」区别的说明（issue #176）。
+    pub difference_hint: SharedString,
+    /// 后端不能原子替换目标时，文件覆盖也走二次确认；这里是该风险说明的标题。
+    pub non_atomic_overwrite_title: SharedString,
+    /// 后端不能原子替换目标时的风险说明正文。
+    pub non_atomic_overwrite_warning: SharedString,
     /// 「仍然覆盖」确认按钮。
     pub overwrite_confirm: SharedString,
     /// 取消确认按钮。
@@ -56,6 +85,10 @@ type ChoiceHandler = Rc<dyn Fn(FileConflictChoice, bool, &mut Window, &mut App)>
 pub struct FileConflictPromptSpec {
     pub name: SharedString,
     pub is_directory: bool,
+    /// 后端能否原子替换目标（暂存 + 原子 rename）。`false` 时文件覆盖也要二次确认。
+    pub atomic_replace: bool,
+    /// 默认推荐的动作；`None` 表示沿用旧行为（只把「覆盖」作为主按钮）。
+    pub preferred: Option<FileConflictChoice>,
     /// 是否展示「应用于全部」复选框。只有存在多个冲突项时才有意义。
     pub show_apply_all: bool,
     pub apply_all: Arc<AtomicBool>,
@@ -69,6 +102,8 @@ pub struct FileConflictPromptSpec {
 pub struct FileConflictPrompt {
     name: SharedString,
     is_directory: bool,
+    atomic_replace: bool,
+    preferred: Option<FileConflictChoice>,
     show_apply_all: bool,
     apply_all: Arc<AtomicBool>,
     labels: FileConflictPromptLabels,
@@ -84,6 +119,8 @@ impl FileConflictPrompt {
         Self {
             name: spec.name,
             is_directory: spec.is_directory,
+            atomic_replace: spec.atomic_replace,
+            preferred: spec.preferred,
             show_apply_all: spec.show_apply_all,
             apply_all: spec.apply_all,
             labels: spec.labels,
@@ -113,7 +150,7 @@ impl FileConflictPrompt {
         let apply_all = self.apply_all.clone();
         let on_choice = self.on_choice.clone();
         let button = Button::new(format!("file-conflict-{choice:?}")).label(label);
-        if requires_overwrite_confirmation(choice, self.is_directory) {
+        if requires_overwrite_confirmation(choice, self.is_directory, self.atomic_replace) {
             let prompt = cx.entity();
             return button.on_click(move |_, _window, cx| {
                 prompt.update(cx, |this, cx| {
@@ -138,7 +175,16 @@ impl Render for FileConflictPrompt {
         let content = if self.confirming_overwrite {
             content.child(self.overwrite_warning(cx))
         } else {
-            content.child(self.labels.choose_action.clone())
+            content
+                .child(self.labels.choose_action.clone())
+                .when(self.is_directory, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.labels.difference_hint.clone()),
+                    )
+                })
         };
         let content = content.when(self.show_apply_all, |this| {
             this.child(self.apply_all_checkbox(cx))
@@ -191,9 +237,23 @@ impl FileConflictPrompt {
             })
     }
 
-    /// 「覆盖」是整目录替换的风险说明，用红色文字直接展示在原对话框里。
+    /// 「覆盖」的风险说明，用红色文字直接展示在原对话框里。
+    ///
+    /// 目录覆盖是整目录替换；文件覆盖只有在后端不能原子替换时才需要说明
+    /// （传输中断可能留下缺失或半写的目标）。
     fn overwrite_warning(&self, cx: &App) -> impl IntoElement {
         let danger = cx.theme().danger;
+        let (title, body) = if self.is_directory {
+            (
+                self.labels.overwrite_warning_title.clone(),
+                self.labels.overwrite_warning.clone(),
+            )
+        } else {
+            (
+                self.labels.non_atomic_overwrite_title.clone(),
+                self.labels.non_atomic_overwrite_warning.clone(),
+            )
+        };
         div()
             .p_3()
             .rounded_md()
@@ -205,15 +265,9 @@ impl FileConflictPrompt {
                     .text_sm()
                     .font_semibold()
                     .text_color(danger)
-                    .child(self.labels.overwrite_warning_title.clone()),
+                    .child(title),
             )
-            .child(
-                div()
-                    .mt_1()
-                    .text_sm()
-                    .text_color(danger)
-                    .child(self.labels.overwrite_warning.clone()),
-            )
+            .child(div().mt_1().text_sm().text_color(danger).child(body))
             .when(self.apply_all.load(Ordering::Relaxed), |el| {
                 el.child(
                     div()
@@ -241,18 +295,25 @@ impl FileConflictPrompt {
             .ghost(),
         ];
         if self.is_directory {
-            actions.push(
-                self.choose(FileConflictChoice::Merge, self.labels.merge.clone(), cx)
-                    .ghost(),
-            );
+            let merge = self.choose(FileConflictChoice::Merge, self.labels.merge.clone(), cx);
+            actions.push(if self.preferred == Some(FileConflictChoice::Merge) {
+                merge.primary()
+            } else {
+                merge.ghost()
+            });
         }
+        let overwrite = self.choose(
+            FileConflictChoice::Overwrite,
+            self.labels.overwrite.clone(),
+            cx,
+        );
+        // 只有文件夹冲突明确推荐「合并」时才把「覆盖」降级，其余情况保持「覆盖」为主按钮。
         actions.push(
-            self.choose(
-                FileConflictChoice::Overwrite,
-                self.labels.overwrite.clone(),
-                cx,
-            )
-            .primary(),
+            if self.is_directory && self.preferred == Some(FileConflictChoice::Merge) {
+                overwrite.ghost()
+            } else {
+                overwrite.primary()
+            },
         );
         actions
     }
@@ -284,5 +345,72 @@ impl FileConflictPrompt {
             });
 
         vec![cancel, confirm]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileConflictChoice, preferred_conflict_choice, requires_overwrite_confirmation};
+
+    #[test]
+    fn directory_conflicts_prefer_merge_when_configured() {
+        assert_eq!(
+            Some(FileConflictChoice::Merge),
+            preferred_conflict_choice(true, true, true)
+        );
+        assert_eq!(None, preferred_conflict_choice(true, false, true));
+        // 文件冲突永远推荐覆盖，与目录设置无关。
+        assert_eq!(
+            Some(FileConflictChoice::Overwrite),
+            preferred_conflict_choice(false, true, true)
+        );
+        assert_eq!(None, preferred_conflict_choice(false, true, false));
+    }
+
+    #[test]
+    fn directory_overwrite_still_requires_confirmation() {
+        assert!(requires_overwrite_confirmation(
+            FileConflictChoice::Overwrite,
+            true,
+            true
+        ));
+        assert!(!requires_overwrite_confirmation(
+            FileConflictChoice::Overwrite,
+            false,
+            true
+        ));
+        assert!(!requires_overwrite_confirmation(
+            FileConflictChoice::Merge,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn file_overwrite_requires_confirmation_only_without_atomic_replace() {
+        // 后端能原子替换：文件覆盖直接执行。
+        assert!(!requires_overwrite_confirmation(
+            FileConflictChoice::Overwrite,
+            false,
+            true
+        ));
+        // 后端不能原子替换（如 FTP）：文件覆盖也要二次确认。
+        assert!(requires_overwrite_confirmation(
+            FileConflictChoice::Overwrite,
+            false,
+            false
+        ));
+        // 目录覆盖与后端能力无关，始终确认。
+        assert!(requires_overwrite_confirmation(
+            FileConflictChoice::Overwrite,
+            true,
+            true
+        ));
+        // 非覆盖动作从不确认。
+        assert!(!requires_overwrite_confirmation(
+            FileConflictChoice::Skip,
+            false,
+            false
+        ));
     }
 }

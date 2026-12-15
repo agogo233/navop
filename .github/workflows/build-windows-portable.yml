@@ -49,9 +49,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: x86_64-pc-windows-msvc
-          # 固定 1.99.1：cargo 1.100 的新构建布局在 Windows 上把 rustc
-          # 命令行撑到 4.4 万字符，超过 CreateProcess 上限，sccache 无法 spawn。
-          toolchain: 1.99.1
+          # 跟随上游 GPUI 使用 Rust 1.100；Windows 保留短构建路径（见上），
+          # 避免触发 CreateProcess 的 32,767 字符上限。
+          toolchain: 1.100.0
           cache: false
           rustflags: ""
 

@@ -44,6 +44,12 @@ use super::session::NshSession;
 /// 能力面注册的 UI set 名字：页面写 `nativeModule("navop")`。
 pub(crate) const UI_SET: &str = "navop";
 
+/// 面板放大的宿主回调：页面调 `App.maximize()` 时由宿主决定“放大到哪”。
+///
+/// 用不透明回调而不是暴露侧栏类型：universal-plugins 不依赖终端侧栏，
+/// 宿主（navop_app）在打开面板时把“把这个面板铺满内容区”的动作注进来。
+pub type PanelMaximizeHandler = Arc<dyn Fn(&mut gpui::App) -> bool + Send + Sync>;
+
 /// 一个 surface（tab / 面板）的宿主上下文，经 `AppOptions::context` 注入，
 /// 模块函数用 [`SurfaceApi::current`] 取回。
 ///
@@ -61,6 +67,8 @@ pub(crate) struct SurfaceApi {
     pub(crate) panel: Option<String>,
     pub(crate) anchor: Option<String>,
     pub(crate) dispatcher: MainThread,
+    /// 面板放大回调（只有面板 surface 有；tab 为 `None`）。
+    pub(crate) maximize: Option<PanelMaximizeHandler>,
     /// 页面自己的 provider 会话；模块里的能力面目前都用不上它，留作
     /// cancellation / 资源订阅的入口。
     #[allow(dead_code)]
@@ -86,11 +94,18 @@ impl SurfaceApi {
             panel: None,
             anchor: None,
             dispatcher,
+            maximize: None,
             session,
             tabs: None,
             #[cfg(feature = "nsh-db")]
             db_plane: Arc::new(super::abi_db::DbPlane::new()),
         }
+    }
+
+    /// 挂上面板放大回调（只有面板 surface 会挂）。
+    pub(crate) fn with_maximize(mut self, maximize: Option<PanelMaximizeHandler>) -> Self {
+        self.maximize = maximize;
+        self
     }
 
     pub(crate) fn with_panel(mut self, panel: Option<String>, anchor: Option<String>) -> Self {
@@ -196,6 +211,23 @@ impl App {
             })
             .await?;
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// 原地放大当前面板：`App.maximize()`。
+    ///
+    /// 面板铺满终端内容区、复用同一个页面实例：不重连、不新开页签，
+    /// 再调一次还原。页签里的页面没有“可放大的容器”，返回 `{"ok": false}`。
+    pub(crate) async fn maximize() -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.app")?;
+        let Some(maximize) = api.maximize.clone() else {
+            return Ok(serde_json::json!({ "ok": false, "maximized": false }));
+        };
+        let maximized = api
+            .dispatcher
+            .run_with(move |cx| Ok(maximize(cx)))
+            .await?;
+        Ok(serde_json::json!({ "ok": true, "maximized": maximized }))
     }
 }
 
@@ -741,6 +773,97 @@ impl Terminal {
             "timedOut": result.timed_out,
             "commandId": result.command_id,
             "startedAtMs": result.started_at_ms,
+        }))
+    }
+
+    /// 轮询后台命令状态（`{ commandId }`），配合 `sshExec({ mode: "background" })`。
+    pub(crate) async fn ssh_poll(opts: Value) -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.terminal")?;
+        let command_id = required_str(&opts, "commandId", "Terminal.sshPoll")?;
+        let registry = terminal_registry(&api).await?;
+        let result = registry
+            .remote_command_poll(public_mcp::remote_ops::RemoteCommandPollRequest {
+                command_id: command_id.clone(),
+            })
+            .map_err(|error| format!("轮询后台命令失败: {error}"))?;
+        Ok(serde_json::json!({
+            "commandId": result.command_id,
+            "status": result.status,
+            "exitCode": result.exit_code,
+            "durationMs": result.duration_ms,
+            "stdoutBytes": result.stdout_bytes,
+            "stderrBytes": result.stderr_bytes,
+        }))
+    }
+
+    /// 增量读取后台命令输出（`{ commandId, stdoutOffset?, stderrOffset?, limitBytes? }`）。
+    ///
+    /// 返回绝对偏移与 `nextStdoutOffset` / `nextStderrOffset`：调用方回填这两个
+    /// 游标即可只读新增内容，配合 `sshPoll` 做流式跟随。
+    pub(crate) async fn ssh_read(opts: Value) -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.terminal")?;
+        let command_id = required_str(&opts, "commandId", "Terminal.sshRead")?;
+        let stdout_offset = opts
+            .get("stdoutOffset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let stderr_offset = opts
+            .get("stderrOffset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let limit_bytes = opts
+            .get("limitBytes")
+            .and_then(Value::as_u64)
+            .map(|limit| limit as usize);
+        let registry = terminal_registry(&api).await?;
+        let result = registry
+            .remote_command_output(public_mcp::remote_ops::RemoteCommandOutputRequest {
+                command_id: command_id.clone(),
+                stdout_offset,
+                stderr_offset,
+                limit_bytes,
+            })
+            .map_err(|error| format!("读取后台命令输出失败: {error}"))?;
+        Ok(serde_json::json!({
+            "commandId": result.command_id,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "stdoutStartOffset": result.stdout_start_offset,
+            "stderrStartOffset": result.stderr_start_offset,
+            "nextStdoutOffset": result.next_stdout_offset,
+            "nextStderrOffset": result.next_stderr_offset,
+            "stdoutDiscardedBytes": result.stdout_discarded_bytes,
+            "stderrDiscardedBytes": result.stderr_discarded_bytes,
+            "truncated": result.truncated,
+        }))
+    }
+
+    /// 取消后台命令（`{ commandId, signal? }`，signal 默认 `sigint`）。
+    pub(crate) async fn ssh_cancel(opts: Value) -> Result<Value, String> {
+        let api = SurfaceApi::current()?;
+        api.require("navop.terminal")?;
+        let command_id = required_str(&opts, "commandId", "Terminal.sshCancel")?;
+        let signal = match opts.get("signal").and_then(Value::as_str) {
+            Some("sigterm") => public_mcp::remote_ops::RemoteCommandSignal::Sigterm,
+            Some("sigint") | None => public_mcp::remote_ops::RemoteCommandSignal::Sigint,
+            Some(other) => {
+                return Err(format!(
+                    "INVALID_ARGUMENT: Terminal.sshCancel 的 signal 只能是 sigint/sigterm（收到 {other}）"
+                ))
+            }
+        };
+        let registry = terminal_registry(&api).await?;
+        let result = registry
+            .remote_command_cancel(public_mcp::remote_ops::RemoteCommandCancelRequest {
+                command_id: command_id.clone(),
+                signal,
+            })
+            .map_err(|error| format!("取消后台命令失败: {error}"))?;
+        Ok(serde_json::json!({
+            "commandId": result.command_id,
+            "status": result.status,
         }))
     }
 }

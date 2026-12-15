@@ -1,18 +1,26 @@
-use gpui::{InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div, px};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    ExternalPaths, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div, px,
+};
 use gpui_component::{
-    ActiveTheme, Sizable, Size, h_flex,
+    ActiveTheme, Disableable, Sizable, Size,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{Input, Textarea},
     scroll::ScrollableElement,
+    select::Select,
     switch::Switch,
     tab::{Tab, TabBar},
     v_flex,
 };
+use one_assets::IconName;
 use rust_i18n::t;
 
 use super::form::CredentialForm;
 
 impl Render for CredentialForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        self.apply_pending_private_key_path(window, cx);
         let active_tab = self.active_tab;
 
         v_flex()
@@ -75,6 +83,10 @@ impl CredentialForm {
                 t!("CredentialForm.username").to_string(),
                 Input::new(&self.username_input).w_full(),
             ))
+            .child(form_hint(
+                t!("CredentialForm.username_hint").to_string(),
+                cx,
+            ))
             .child(form_field(
                 t!("CredentialForm.password").to_string(),
                 Input::new(&self.password_input).w_full().mask_toggle(),
@@ -83,6 +95,7 @@ impl CredentialForm {
     }
 
     fn render_ssh_key_tab(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let username_missing = self.username_input.read(cx).value().trim().is_empty();
         v_flex()
             .w_full()
             .gap_3()
@@ -91,9 +104,44 @@ impl CredentialForm {
                 t!("CredentialForm.ssh_key_description").to_string(),
                 cx,
             ))
+            .child(self.render_generate_ssh_key(cx))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(form_field(
+                        t!("CredentialForm.ssh_key_username").to_string(),
+                        Input::new(&self.username_input).w_full(),
+                    ))
+                    .when(username_missing, |this| {
+                        this.child(form_hint(
+                            t!("CredentialForm.private_key_username_missing").to_string(),
+                            cx,
+                        ))
+                    }),
+            )
             .child(form_field(
                 t!("CredentialForm.private_key_path").to_string(),
-                Input::new(&self.private_key_path_input).w_full(),
+                h_flex()
+                    .id("credential-private-key-drop")
+                    .w_full()
+                    .gap_2()
+                    .on_drop(cx.listener(|form, paths: &ExternalPaths, window, cx| {
+                        form.accept_dropped_private_key_path(paths, window, cx);
+                    }))
+                    .child(Input::new(&self.private_key_path_input).flex_1())
+                    .child(
+                        Button::new("credential-browse-private-key")
+                            .icon(IconName::FolderOpen)
+                            .ghost()
+                            .tooltip(t!("CredentialForm.private_key_path_browse").to_string())
+                            .on_click(
+                                cx.listener(|form, _, _, cx| form.browse_private_key_path(cx)),
+                            ),
+                    ),
+            ))
+            .child(form_hint(
+                t!("CredentialForm.private_key_path_hint").to_string(),
+                cx,
             ))
             .child(form_field(
                 t!("CredentialForm.private_key_content").to_string(),
@@ -108,6 +156,95 @@ impl CredentialForm {
                 Input::new(&self.passphrase_input).w_full().mask_toggle(),
             ))
             .child(self.render_forward_to_agent_setting(cx))
+    }
+
+    /// 「生成密钥」入口：按所选算法生成密钥对，私钥填进表单、公钥复制到剪贴板并留在下方展示。
+    fn render_generate_ssh_key(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .p_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(t!("CredentialForm.generate_key").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        t!("CredentialForm.generate_key_description").to_string(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(Select::new(&self.algorithm_select).small())
+                            .child(
+                                Button::new("credential-generate-key")
+                                    .small()
+                                    .outline()
+                                    .disabled(self.generating_key)
+                                    .label(if self.generating_key {
+                                        t!("CredentialForm.generate_key_running").to_string()
+                                    } else {
+                                        t!("CredentialForm.generate_key_action").to_string()
+                                    })
+                                    .on_click(cx.listener(|form, _, window, cx| {
+                                        form.generate_key(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(self.generated_public_key.clone(), |this, public_key| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t!("CredentialForm.generate_key_public_key").to_string()),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().text_xs().child(public_key))
+                                .child(
+                                    Button::new("credential-generate-key-copy-public")
+                                        .small()
+                                        .outline()
+                                        .label(
+                                            t!("CredentialForm.generate_key_copy_public_key")
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(|form, _, _, cx| {
+                                            form.copy_generated_public_key(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn render_forward_to_agent_setting(&self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -232,6 +369,14 @@ fn info_panel(title: String, description: String, cx: &gpui::App) -> impl IntoEl
         )
 }
 
+fn form_hint(text: String, cx: &gpui::App) -> impl IntoElement {
+    div()
+        .w_full()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
 fn form_field(label: String, input: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap_1()
@@ -332,6 +477,40 @@ mod tests {
     }
 
     #[test]
+    fn ssh_key_tab_offers_key_generation() {
+        let source = include_str!("form_render.rs");
+        let ssh_key = source
+            .split("fn render_ssh_key_tab")
+            .nth(1)
+            .and_then(|source| source.split("fn render_generate_ssh_key").next())
+            .expect("SSH key tab");
+        let form = include_str!("form.rs");
+
+        assert!(ssh_key.contains("self.render_generate_ssh_key(cx)"));
+        assert!(source.contains("credential-generate-key"));
+        assert!(source.contains("CredentialForm.generate_key_action"));
+        assert!(source.contains("Select::new(&self.algorithm_select)"));
+        assert!(source.contains("form.generate_key(window, cx)"));
+        assert!(form.contains("pub(super) fn generate_key"));
+        assert!(form.contains("one_core::storage::generate_ssh_key(algorithm, &comment)"));
+        assert!(form.contains("cx.background_spawn("));
+        assert!(form.contains("SshKeyAlgorithm::ALL"));
+        assert!(
+            form.contains(
+                "cx.write_to_clipboard(ClipboardItem::new_string(key.public_key_openssh))"
+            )
+        );
+        assert!(form.contains("CredentialForm.generate_key_success"));
+        assert!(form.contains("CredentialForm.generate_key_failed"));
+        // 生成后的公钥要留在表单里可见（#558），不能只落在剪贴板。
+        assert!(form.contains("pub(super) generated_public_key: Option<String>"));
+        assert!(form.contains("self.generated_public_key = Some(key.public_key_openssh.clone())"));
+        assert!(source.contains("credential-generate-key-copy-public"));
+        assert!(source.contains("CredentialForm.generate_key_copy_public_key"));
+        assert!(form.contains("pub(super) fn copy_generated_public_key"));
+    }
+
+    #[test]
     fn credential_type_picker_is_removed_and_sync_stays_in_basic_info() {
         let render = include_str!("form_render.rs");
         let production = render
@@ -343,5 +522,28 @@ mod tests {
         assert!(!production.contains(".when(self.is_editing(),"));
         assert!(production.contains("self.render_sync_settings(cx)"));
         assert!(!production.contains("CredentialForm.tab_sync"));
+    }
+
+    #[test]
+    fn credential_form_explains_username_and_key_path_requirements() {
+        let source = include_str!("form_render.rs");
+        let basic = source
+            .split("fn render_basic_tab")
+            .nth(1)
+            .and_then(|source| source.split("fn render_ssh_key_tab").next())
+            .expect("basic tab");
+        let ssh_key = source
+            .split("fn render_ssh_key_tab")
+            .nth(1)
+            .and_then(|source| source.split("fn render_generate_ssh_key").next())
+            .expect("SSH key tab");
+
+        assert!(source.contains("fn form_hint("));
+        assert!(basic.contains("CredentialForm.username_hint"));
+        assert!(ssh_key.contains("CredentialForm.private_key_path_hint"));
+        assert!(ssh_key.contains("CredentialForm.private_key_username_missing"));
+        assert!(ssh_key.contains("CredentialForm.ssh_key_username"));
+        assert!(ssh_key.contains("Input::new(&self.username_input)"));
+        assert!(ssh_key.contains("username_missing"));
     }
 }

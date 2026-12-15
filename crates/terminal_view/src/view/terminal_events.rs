@@ -5,9 +5,30 @@ use super::credential_capture::{
 use super::*;
 
 impl TerminalView {
+    /// 回显确认（issue #570）：终端把同一行文本回显出来，才算这条命令真的被提交。
+    ///
+    /// 密码提示等 echo off 场景不会回显，因此键入的密码不会被写进历史；
+    /// 同时也能过滤掉按了回车但被本地编辑（行内补全）改写掉的内容。
+    fn confirm_typed_history_command(&mut self, cx: &mut Context<Self>) {
+        let Some(command) = self.typed_history_awaiting.clone() else {
+            return;
+        };
+        // 锁忙时保留回显确认，等下一次 Wakeup，避免 UI 等待解析线程。
+        let Some(snapshot) = self.terminal.read(cx).scroll_proxy().try_recent_text(3) else {
+            return;
+        };
+        if !snapshot.text.contains(&command) {
+            return;
+        }
+        self.typed_history_awaiting = None;
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.record_typed_history_command(&command, cx)
+        });
+    }
+
     pub(super) fn handle_terminal_event(
         &mut self,
-        _terminal: &Entity<Terminal>,
+        terminal: &Entity<Terminal>,
         event: &TerminalModelEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -41,9 +62,12 @@ impl TerminalView {
             TerminalModelEvent::Wakeup => {
                 self.sync_recording_ticker(cx);
                 self.sync_credential_capture(cx);
+                self.sync_keychain_prompt(cx);
                 self.ensure_ssh_tool_panels(window, cx);
                 self.sync_zmodem_background_task(None, cx);
                 self.focus_terminal_after_connect_if_ready(window, cx);
+                self.notify_x11_ready_once(window, cx);
+                self.confirm_typed_history_command(cx);
                 self.refresh_history_prompt_matches(cx);
                 cx.emit(TabContentEvent::ContentChanged);
                 cx.notify();
@@ -51,8 +75,17 @@ impl TerminalView {
             TerminalModelEvent::HostKeyVerificationRequired => {
                 self.show_host_key_verification_dialog(window, cx);
             }
+            TerminalModelEvent::ShellHistoryUnavailable => {
+                // issue #570：堡垒机等设备读不到历史时，让面板的空状态说明原因。
+                // 终端内的连接生命周期反馈必须保持内联，不能弹浮层通知。
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_remote_history_unavailable(true, cx);
+                });
+            }
             TerminalModelEvent::CommandHistoryChanged => {
                 self.sidebar.update(cx, |sidebar, cx| {
+                    // 有历史写入就说明这次会话能拿到历史，复位空状态的原因提示。
+                    sidebar.set_remote_history_unavailable(false, cx);
                     sidebar.refresh_history_commands(cx);
                 });
                 self.refresh_history_prompt_matches(cx);
@@ -105,6 +138,13 @@ impl TerminalView {
             TerminalModelEvent::Bell => {
                 // 可选：播放声音或闪烁标签
             }
+            TerminalModelEvent::Notification(notification) => {
+                let attention = one_core::tab_container::TabAttention::from_notification(
+                    notification.title.clone(),
+                    notification.body.clone(),
+                );
+                cx.emit(TabContentEvent::Attention(attention));
+            }
             TerminalModelEvent::ChildExit(_) => {
                 cx.notify();
             }
@@ -119,6 +159,22 @@ impl TerminalView {
                     sidebar.set_file_manager_initial_dir(reported.clone(), cx);
                     sidebar.sync_file_manager_path(reported, cx);
                 });
+            }
+            TerminalModelEvent::TmuxChanged(_) => {
+                let tmux_state = terminal.read(cx).tmux_session().cloned();
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.sync_tmux_panes_state(tmux_state, cx);
+                });
+                if let Some(reported) = terminal.read(cx).tmux_reported_working_dir() {
+                    let path = reported.path.clone();
+                    self.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.sync_workspace_explorer_path(path, cx);
+                        sidebar.set_file_manager_initial_dir(reported.clone(), cx);
+                        sidebar.sync_file_manager_path(reported, cx);
+                    });
+                }
+                cx.emit(TabContentEvent::StateChanged);
+                cx.notify();
             }
             TerminalModelEvent::LockStateChanged => {
                 cx.emit(TabContentEvent::StateChanged);

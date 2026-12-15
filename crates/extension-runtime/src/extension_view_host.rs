@@ -63,10 +63,16 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
     ) -> BoxFuture<'static, anyhow::Result<extension_view::MarketplaceInstallOutcome>> {
         async move {
             let host_entry = to_host_entry(entry);
+            let expected_entry_id = Some(host_entry.id.clone());
             let staging =
                 host_downloader::download_marketplace_entry_to_staging(http_client, &host_entry)
                     .await?;
-            review_downloaded_extension(staging, host_entry.kind, to_view_entry(host_entry))
+            review_downloaded_extension(
+                staging,
+                host_entry.kind,
+                to_view_entry(host_entry),
+                expected_entry_id,
+            )
         }
         .boxed()
     }
@@ -103,14 +109,42 @@ impl extension_view::ExtensionViewHost for MainExtensionViewHost {
             manifest_fallback_url: None,
             screenshots: Vec::new(),
         };
-        review_downloaded_extension(staging, kind, entry)
+        review_downloaded_extension(staging, kind, entry, None)
     }
 
     fn install_confirmed_staging(
         &self,
         staging: PathBuf,
+        expected_entry_id: Option<String>,
     ) -> anyhow::Result<extension_view::ExtensionSummary> {
-        let summary = install_staging_with_permission(&staging);
+        // 市场安装的对话框已经逐条列出 manifest 权限并拿到同意：安装成功后把这
+        // 次同意写成该扩展的运行时批准，首次打开不再重复询问。本地复制安装
+        // （没有 expected_entry_id）没有对等审查，仍然走首次打开审批。
+        let approval = if expected_entry_id.is_some() {
+            match crate::nsh_permissions::install_approval_request(&staging) {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "读取待安装扩展的权限声明失败，首次打开时会再次确认"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let summary = install_staging_with_permission(&staging, expected_entry_id.as_deref());
+        if summary.is_ok()
+            && let Some(request) = approval
+            && let Err(error) = crate::nsh_permissions::record_approval(&request)
+        {
+            tracing::warn!(
+                extension_id = %request.extension_id,
+                error = %format!("{error:#}"),
+                "记录安装时的扩展权限批准失败，首次打开时会再次确认"
+            );
+        }
         let _ = std::fs::remove_dir_all(&staging);
         summary
     }
@@ -282,7 +316,16 @@ fn review_downloaded_extension(
     staging: PathBuf,
     kind: host_extension::ExtensionKind,
     entry: extension_view::MarketplaceEntry,
+    expected_entry_id: Option<String>,
 ) -> anyhow::Result<extension_view::MarketplaceInstallOutcome> {
+    // 下载完成即校验包内身份：条目 A 不得装出条目 B 的包。
+    if let Some(expected) = expected_entry_id.as_deref()
+        && let Err(err) =
+            host_downloader::verify_package_identity(&staging, Some(kind), Some(expected))
+    {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
     if let Err(err) = ensure_language_package_supported(kind) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
@@ -305,17 +348,19 @@ fn review_downloaded_extension(
                 entry,
                 target_extension_id,
                 staging,
+                expected_entry_id,
                 review,
             },
         ));
     }
-    let summary = match install_staging_without_permission(&staging, kind) {
-        Ok(summary) => summary,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
+    let summary =
+        match install_staging_without_permission(&staging, kind, expected_entry_id.as_deref()) {
+            Ok(summary) => summary,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(err);
+            }
+        };
     let _ = std::fs::remove_dir_all(&staging);
     Ok(extension_view::MarketplaceInstallOutcome::Installed(
         summary,
@@ -342,48 +387,61 @@ fn permission_review_for_staging(
 fn install_staging_without_permission(
     staging: &std::path::Path,
     kind: host_extension::ExtensionKind,
+    expected_entry_id: Option<&str>,
 ) -> anyhow::Result<extension_view::ExtensionSummary> {
     let registry = registry()?;
     let registry = registry
         .read()
         .map_err(|err| anyhow::anyhow!("registry lock poisoned: {err}"))?;
-    host_downloader::install_from_staging_generic(staging, &registry, Some(kind))
-        .map(to_view_summary)
+    host_downloader::install_from_staging_with_policy(
+        staging,
+        &registry,
+        Some(kind),
+        false,
+        expected_entry_id,
+    )
+    .map(to_view_summary)
 }
 
 fn install_staging_with_permission(
     staging: &std::path::Path,
+    expected_entry_id: Option<&str>,
 ) -> anyhow::Result<extension_view::ExtensionSummary> {
     let registry = registry()?;
     let registry = registry
         .read()
         .map_err(|err| anyhow::anyhow!("registry lock poisoned: {err}"))?;
-    host_downloader::install_from_staging_with_high_risk_permissions(
+    host_downloader::install_confirmed_staging(
         staging,
         &registry,
         Some(host_extension::ExtensionKind::Composite),
+        expected_entry_id,
     )
     .map(to_view_summary)
 }
 
 fn to_view_summary(summary: host_extension::ExtensionSummary) -> extension_view::ExtensionSummary {
-    let shell_app = if summary.kind == host_extension::ExtensionKind::Composite {
-        load_from_dir(&summary.path).ok().and_then(|manifest| {
-            manifest.contributes.shell_app.map(|app| {
-                extension_view::ShellAppSummary::new(
-                    app.title.unwrap_or_else(|| summary.name.clone()),
-                )
-            })
+    let manifest = (summary.kind == host_extension::ExtensionKind::Composite)
+        .then(|| load_from_dir(&summary.path).ok())
+        .flatten();
+    let display_name = manifest
+        .as_ref()
+        .map(|manifest| manifest.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&summary.name)
+        .to_string();
+    let shell_app = manifest.and_then(|manifest| {
+        manifest.contributes.shell_app.map(|app| {
+            extension_view::ShellAppSummary::new(app.title.unwrap_or_else(|| display_name.clone()))
         })
-    } else {
-        None
-    };
+    });
     extension_view::ExtensionSummary::new(
         to_view_kind(summary.kind),
         summary.name,
         summary.version,
         summary.path,
     )
+    .with_display_name(display_name)
     .with_description(summary.description)
     .with_file_extensions(summary.file_extensions)
     .with_languages(summary.languages)
@@ -699,6 +757,34 @@ mod tests {
             vec!["rust".to_string(), "typescript".to_string()],
             view.languages
         );
+    }
+
+    #[test]
+    fn composite_view_summary_uses_manifest_name_for_display() {
+        let dir = tempfile::tempdir().expect("temporary extension directory");
+        std::fs::write(
+            dir.path().join("extension.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "com.example.docker-tools",
+                "name": "Docker Tools",
+                "version": "1.2.3",
+                "description": "Manage containers",
+                "engines": { "onetcli": ">=0.1.0" }
+            }"#,
+        )
+        .expect("write extension manifest");
+        let summary = host_extension::ExtensionSummary::new(
+            host_extension::ExtensionKind::Composite,
+            "com.example.docker-tools",
+            "1.2.3",
+            dir.path().to_path_buf(),
+        );
+
+        let view = to_view_summary(summary);
+
+        assert_eq!("com.example.docker-tools", view.name);
+        assert_eq!("Docker Tools", view.display_name);
     }
 
     #[test]

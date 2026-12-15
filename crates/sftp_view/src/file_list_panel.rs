@@ -1,7 +1,7 @@
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, FocusHandle, Focusable, IntoElement,
-    ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Render, Styled,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    Anchor, AnyElement, App, Context, Entity, ExternalDragPayload, FileDragPaths, FocusHandle,
+    Focusable, IntoElement, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement, Render,
+    Styled, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Icon, InteractiveElementExt, Sizable,
@@ -345,6 +345,7 @@ pub struct FileListPanel {
     is_remote: bool,
     drag_source: DragSource,
     opposite_is_remote: bool,
+    server_archive_supported: bool,
 
     items: Vec<FileItem>,
     filtered_indices: Vec<usize>,
@@ -419,6 +420,7 @@ impl FileListPanel {
                 DragSource::LocalLeft
             },
             opposite_is_remote: false,
+            server_archive_supported: false,
             items: Vec::new(),
             filtered_indices: Vec::new(),
             selected_indices: HashSet::new(),
@@ -454,6 +456,14 @@ impl FileListPanel {
             return;
         }
         self.opposite_is_remote = is_remote;
+        cx.notify();
+    }
+
+    pub fn set_server_archive_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
+        if self.server_archive_supported == supported {
+            return;
+        }
+        self.server_archive_supported = supported;
         cx.notify();
     }
 
@@ -1362,7 +1372,10 @@ impl FileListPanel {
         // 远程端点：下载或服务器间传输。
         if is_remote {
             let view_download = view_ref.clone();
-            let (label, icon) = match transfer_menu_action(source, opposite_is_remote) {
+            let transfer_action = transfer_menu_action(source, opposite_is_remote);
+            let can_download_archive = matches!(transfer_action, TransferMenuAction::Download)
+                && view.read(cx).server_archive_supported;
+            let (label, icon) = match transfer_action {
                 TransferMenuAction::Download => {
                     (t!("Common.download").to_string(), IconName::ArrowDown)
                 }
@@ -1387,6 +1400,20 @@ impl FileListPanel {
                         });
                     })),
             );
+            if can_download_archive {
+                let view_archive_download = view_ref.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(t!("File.download_archive").to_string())
+                        .icon(IconName::Archive)
+                        .on_click(window.listener_for(
+                            &view_archive_download,
+                            move |this, _, _, cx| {
+                                this.select_context_target(filtered_ix, cx);
+                                cx.emit(FileListPanelEvent::DownloadArchive);
+                            },
+                        )),
+                );
+            }
 
             if capabilities.supports_remote_editing && !is_dir {
                 let view_edit = view_ref.clone();
@@ -1653,6 +1680,13 @@ pub enum FileListPanelEvent {
         name: String,
         full_path: String,
     },
+    /// 拖拽内容落到某个目录行上（`target_path` 是目标目录的完整路径，issue #608）
+    DroppedOnDirectory {
+        target_path: String,
+        items: DraggedFileItems,
+    },
+    /// 在服务器端打包当前选中的文件/文件夹后下载
+    DownloadArchive,
     Edit {
         full_path: String,
     },
@@ -1738,6 +1772,25 @@ pub struct DraggedFileItems {
     pub items: Vec<DraggedFileItem>,
     pub is_remote: bool,
     pub(crate) source: DragSource,
+}
+
+/// 拖出窗口时交给系统的载荷（issue #608）：只有本地文件能直接交给系统文件管理器；
+/// 远端文件还没有落地到磁盘，交给系统只会是一个不存在的路径。
+pub(crate) fn external_drag_payload_for(items: &DraggedFileItems) -> Option<ExternalDragPayload> {
+    if items.is_remote {
+        return None;
+    }
+    let entries = items
+        .items
+        .iter()
+        .map(|item| {
+            (
+                std::path::PathBuf::from(item.full_path.clone()),
+                item.is_dir,
+            )
+        })
+        .collect::<Vec<_>>();
+    (!entries.is_empty()).then(|| ExternalDragPayload::Files(FileDragPaths::new(entries)))
 }
 
 impl DraggedFileItems {
@@ -1863,14 +1916,30 @@ impl Render for DraggedFileItem {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectorySizeState, FileColumn, FileContextMenuCapabilities, FileItem,
-        FileListContentState, TransferMenuAction, directory_context_menu_capabilities,
-        display_file_name, file_context_menu_capabilities, file_list_content_state,
-        format_file_size, size_sort_key, transfer_menu_action,
+        DirectorySizeState, DraggedFileItem, DraggedFileItems, FileColumn,
+        FileContextMenuCapabilities, FileItem, FileListContentState, TransferMenuAction,
+        directory_context_menu_capabilities, display_file_name, external_drag_payload_for,
+        file_context_menu_capabilities, file_list_content_state, format_file_size, size_sort_key,
+        transfer_menu_action,
     };
     use crate::endpoint::DragSource;
     use std::collections::HashSet;
     use std::time::UNIX_EPOCH;
+
+    fn dragged_item(name: &str, is_remote: bool) -> DraggedFileItem {
+        DraggedFileItem {
+            name: name.to_string(),
+            size: 1,
+            is_dir: false,
+            full_path: format!("/tmp/{name}"),
+            is_remote,
+            source: DragSource::LocalLeft,
+        }
+    }
+
+    fn dragged_items(items: Vec<DraggedFileItem>, is_remote: bool) -> DraggedFileItems {
+        DraggedFileItems::multiple(items, is_remote, DragSource::LocalLeft)
+    }
 
     fn file_item(size: u64) -> FileItem {
         FileItem {
@@ -2102,6 +2171,35 @@ mod tests {
         );
         assert_eq!(None, file_list_content_state(3, 2, true));
     }
+
+    #[test]
+    fn local_files_can_be_dragged_out_to_the_system_file_manager() {
+        // issue #608：本地文件拖出窗口时交给系统真正的路径。
+        let items = dragged_items(vec![dragged_item("report.csv", false)], false);
+
+        let payload = external_drag_payload_for(&items).expect("本地文件应有系统拖拽载荷");
+
+        let gpui::ExternalDragPayload::Files(paths) = payload;
+        assert_eq!(
+            vec![(std::path::PathBuf::from("/tmp/report.csv"), false)],
+            paths.entries().to_vec()
+        );
+    }
+
+    #[test]
+    fn remote_files_are_not_offered_to_the_system_drag() {
+        // 远端文件还没有落地到磁盘，交给系统会是一个不存在的路径。
+        let items = dragged_items(vec![dragged_item("server.log", true)], true);
+
+        assert!(external_drag_payload_for(&items).is_none());
+    }
+
+    #[test]
+    fn empty_selections_have_no_external_payload() {
+        let items = dragged_items(Vec::new(), false);
+
+        assert!(external_drag_payload_for(&items).is_none());
+    }
 }
 
 impl gpui::EventEmitter<FileListPanelEvent> for FileListPanel {}
@@ -2256,6 +2354,25 @@ impl Render for FileListPanel {
                                         .on_drag(drag_items, |drag, _, _, cx| {
                                             cx.new(|_| drag.clone())
                                         })
+                                        .external_drag_payload(
+                                            |items: &DraggedFileItems, _window, _cx| {
+                                                external_drag_payload_for(items)
+                                            },
+                                        )
+                                        .on_drop(cx.listener({
+                                            let drop_target = full_path.clone();
+                                            move |_this, items: &DraggedFileItems, _window, cx| {
+                                                // 目录行把落点上报给视图，由视图按面板侧别决定是下载、上传还是服务端搬运。
+                                                if !drop_target.is_empty() && is_dir {
+                                                    cx.emit(
+                                                        FileListPanelEvent::DroppedOnDirectory {
+                                                            target_path: drop_target.clone(),
+                                                            items: items.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(

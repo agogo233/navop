@@ -55,9 +55,29 @@ impl Drop for GlobalPublicMcpRuntime {
 }
 
 pub fn init(cx: &mut App) {
+    init_agent_tools(cx);
     let discovery_path = public_mcp_discovery_path();
     remove_own_discovery(&discovery_path);
     remove_own_discovery(&legacy_public_mcp_discovery_path());
+    let settings_subscription = cx.observe_global::<AppSettings>(reconcile_runtime);
+    cx.set_global(GlobalPublicMcpRuntime {
+        runtime: None,
+        active_config: None,
+        status: PublicMcpRuntimeStatus::Disabled,
+        generation: 0,
+        session_enabled: false,
+        _settings_subscription: settings_subscription,
+    });
+    reconcile_runtime(cx);
+}
+
+/// 注册内置 Agent 的工具面：工具注册表 provider、ACP 工具模式 provider、内置函数。
+///
+/// 三产品共用内置 Agent，但只有全量产品会启动 `public_mcp_runtime` 的 MCP 服务器。
+/// 这里注册的内容不依赖 `GlobalPublicMcpRuntime`（只有 ACP 模式读取的
+/// `session_enabled` 会因此退化为临时会话），所以独立产品也要调用，
+/// 否则内置 Agent 拿到的是一张空工具表。
+pub fn init_agent_tools(cx: &mut App) {
     ai_chat_view::set_plan_tool_registry_provider(cx, agent_runtime_tool_registry);
     ai_chat_view::set_acp_tool_mode_provider(
         cx,
@@ -91,16 +111,6 @@ pub fn init(cx: &mut App) {
     for definition in internal_functions::builtin_definitions() {
         register_internal_function(cx, definition);
     }
-    let settings_subscription = cx.observe_global::<AppSettings>(reconcile_runtime);
-    cx.set_global(GlobalPublicMcpRuntime {
-        runtime: None,
-        active_config: None,
-        status: PublicMcpRuntimeStatus::Disabled,
-        generation: 0,
-        session_enabled: false,
-        _settings_subscription: settings_subscription,
-    });
-    reconcile_runtime(cx);
 }
 
 fn tool_execution_mode_for_permission(
@@ -122,16 +132,42 @@ fn mcp_permission_mode_for_tool_execution(mode: ToolExecutionMode) -> McpPermiss
 }
 
 pub fn runtime_status(cx: &App) -> PublicMcpRuntimeStatus {
-    cx.try_global::<GlobalPublicMcpRuntime>()
-        .map(|state| {
+    match cx.try_global::<GlobalPublicMcpRuntime>() {
+        Some(state) => {
             let client_count = state
                 .runtime
                 .as_ref()
                 .map(PublicMcpRuntime::client_count)
                 .unwrap_or_default();
             state.status.clone().with_client_count(client_count)
-        })
-        .unwrap_or_default()
+        }
+        // 独立产品的 server 由 `mcp_host` 托管，状态也从那里映射过来，
+        // 否则设置页永远显示「已禁用」。
+        None => status_from_mcp_host(mcp_host::status(cx)),
+    }
+}
+
+fn status_from_mcp_host(status: mcp_host::McpHostStatus) -> PublicMcpRuntimeStatus {
+    match status {
+        mcp_host::McpHostStatus::Disabled => PublicMcpRuntimeStatus::Disabled,
+        mcp_host::McpHostStatus::Starting => PublicMcpRuntimeStatus::Starting { generation: 0 },
+        mcp_host::McpHostStatus::Running {
+            bind_addr,
+            mode,
+            discovery_path,
+            client_count,
+        } => PublicMcpRuntimeStatus::Running {
+            generation: 0,
+            bind_addr,
+            mode,
+            discovery_path,
+            client_count,
+        },
+        mcp_host::McpHostStatus::Failed { message } => PublicMcpRuntimeStatus::Failed {
+            generation: 0,
+            message,
+        },
+    }
 }
 
 pub fn register_internal_function(cx: &mut App, definition: InternalFunctionDefinition) {
@@ -206,9 +242,9 @@ fn register_extension_tools(
         return Ok(());
     };
     let connections = connection_repository(cx).map(|repo| {
-        std::sync::Arc::new(universal_plugins::extension_tools::RepositoryConnectionSource::new(
-            repo,
-        ))
+        std::sync::Arc::new(
+            universal_plugins::extension_tools::RepositoryConnectionSource::new(repo),
+        )
             as std::sync::Arc<
                 dyn universal_plugins::extension_tools::ConnectionSource + Send + Sync,
             >
@@ -483,6 +519,44 @@ mod tests {
     use public_mcp::permissions::PermissionMode;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn standalone_status_maps_from_mcp_host() {
+        use super::{PublicMcpRuntimeStatus, status_from_mcp_host};
+        use public_mcp::discovery::PublicMcpMode;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::path::PathBuf;
+
+        let status = status_from_mcp_host(mcp_host::McpHostStatus::Running {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234),
+            mode: PublicMcpMode::Temporary,
+            discovery_path: PathBuf::from("/tmp/public-mcp.json"),
+            client_count: 2,
+        });
+        match status {
+            PublicMcpRuntimeStatus::Running {
+                bind_addr,
+                mode,
+                discovery_path,
+                client_count,
+                ..
+            } => {
+                assert_eq!(bind_addr.port(), 1234);
+                assert_eq!(mode, PublicMcpMode::Temporary);
+                assert_eq!(discovery_path, PathBuf::from("/tmp/public-mcp.json"));
+                assert_eq!(client_count, 2);
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+        assert!(matches!(
+            status_from_mcp_host(mcp_host::McpHostStatus::Disabled),
+            PublicMcpRuntimeStatus::Disabled
+        ));
+        assert!(matches!(
+            status_from_mcp_host(mcp_host::McpHostStatus::Starting),
+            PublicMcpRuntimeStatus::Starting { .. }
+        ));
+    }
 
     #[test]
     fn staged_discovery_path_stays_next_to_canonical_discovery() {

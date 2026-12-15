@@ -136,7 +136,9 @@ mod tests {
     fn ssh_connection() -> StoredConnection {
         StoredConnection::new_ssh(
             "SSH".to_string(),
-            SshParams { otp: None,
+            SshParams {
+                isolate_session: None,
+                otp: None,
                 remote_file: None,
                 sftp_default_directory: None,
                 disabled_jump_server: None,
@@ -169,6 +171,7 @@ mod tests {
                 icon: None,
                 icon_file_path: None,
                 account_expect: Default::default(),
+                proxy_command: None,
             },
             None,
         )

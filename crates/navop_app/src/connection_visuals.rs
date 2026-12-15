@@ -367,7 +367,9 @@ mod tests {
     }
 
     fn ssh_params() -> SshParams {
-        SshParams { otp: None,
+        SshParams {
+            isolate_session: None,
+            otp: None,
             remote_file: None,
             sftp_default_directory: None,
             disabled_jump_server: None,
@@ -398,6 +400,7 @@ mod tests {
             icon: None,
             icon_file_path: None,
             account_expect: SshAccountExpect::default(),
+            proxy_command: None,
         }
     }
 

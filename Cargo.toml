@@ -57,7 +57,9 @@ members = [
     "crates/ssh",
     "crates/otp",
     "crates/x11_forwarding",
+    "crates/x11_component",
     "crates/sftp",
+    "crates/scp",
     "crates/ftp",
     "crates/sftp_transfer",
     "crates/sftp_view",
@@ -88,17 +90,17 @@ edition = "2024"
 # (`gpui_component`, `gpui_base`, `gpui_shell`, ...).
 # navop 强制 gpui-fast：所有 gpui-kit 系 crate 统一带 features = ["gpui-fast"]，
 # 经 feature 统一把整套 UI 栈切到 GPUI Fast 后端（外部 crate 名 gpui-fast-*）。
-gpui-component = { git = "https://github.com/feigeCode/gpui-kit", rev = "36266413cd4f73e6b1d43e03f94e927b61b2bb9e", features = ["gpui-fast"] }
-gpui-component-assets = { package = "gpui-kit-assets", git = "https://github.com/feigeCode/gpui-kit", rev = "36266413cd4f73e6b1d43e03f94e927b61b2bb9e", features = ["gpui-fast"] }
-gpui-base = { git = "https://github.com/feigeCode/gpui-kit", rev = "36266413cd4f73e6b1d43e03f94e927b61b2bb9e", features = ["gpui-fast"] }
+gpui-component = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
+gpui-component-assets = { package = "gpui-kit-assets", git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
+gpui-base = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
 # gpui-webview（原 gpui-wry）强制 GPUI Fast；#3398 后它依赖
-# gpui-pre-util =0.3.8 的版本要求与下面的 fork 快照天然一致（同一 snapshot 0.3.126）。
-gpui-webview = { git = "https://github.com/feigeCode/gpui-kit", rev = "36266413cd4f73e6b1d43e03f94e927b61b2bb9e" }
-gpui-kit = { git = "https://github.com/feigeCode/gpui-kit", rev = "36266413cd4f73e6b1d43e03f94e927b61b2bb9e", features = ["gpui-fast"] }
+# gpui-pre-util 的版本要求与下面的 fork 快照天然一致（同一 snapshot 0.3.126）。
+gpui-webview = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e" }
+gpui-kit = { git = "https://github.com/feigeCode/gpui-kit", rev = "6280be264e85150ca0ea98899e9c8aa10ab65a8e", features = ["gpui-fast"] }
 
 # nsh GPUI 后端（AppView）：扩展 UI 平面迁往 nsh 宿主形态（方案见
 # docs/extension-resource-plugins/nsh-migration-plan.md）。钉到 fork 的
-# navop/gpui-0.1.14 分支（已按同一 [patch.crates-io] 块对齐 gpui-fast 0.1.14），
+# navop/gpui-0.1.14 分支，并通过同一 [patch.crates-io] 块对齐 gpui-fast 0.1.14，
 # 只开 js（QuickJS 引擎），不带 webview/video 等重组件。
 nsh-platform-gpui = { git = "https://github.com/feigeCode/nsh", branch = "navop/gpui-0.1.14", default-features = false, features = ["js"] }
 # 能力声明（Capabilities）解析用；nsh-platform-gpui 不重导出它。
@@ -183,7 +185,15 @@ one-ui = { path = "crates/one_ui" }
 one-assets = { path = "crates/one-assets" }
 ssh = { path = "crates/ssh" }
 x11_forwarding = { path = "crates/x11_forwarding" }
+x11_component = { path = "crates/x11_component" }
+http_client = { package = "gpui-pre-http-client", version = "0.3.99" }
+ed25519-dalek = "2.2.0"
+fs2 = "0.4.3"
+libloading = "0.8.9"
+libc = "0.2"
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 sftp = { path = "crates/sftp" }
+scp = { path = "crates/scp" }
 ftp = { path = "crates/ftp" }
 sftp_transfer = { path = "crates/sftp_transfer" }
 terminal = { path = "crates/terminal" }
@@ -285,8 +295,8 @@ redis_client = { package = "redis", version = "0.27", features = [
 
 # SSH and SFTP
 # dsa feature enables verifying/offering the legacy ssh-dss host-key algorithm.
-russh = { version = "0.65.1", features = ["dsa"] }
-russh-sftp = "3.0.1"
+russh = { version = "0.65.4", features = ["dsa"] }
+russh-sftp = "4.0.0"
 tokio-socks = "0.5"
 async_ftp = "6.0.0"
 
@@ -453,14 +463,16 @@ gpui-fast-windows          = { git = "https://github.com/feigeCode/gpui-fast.git
 # Regression test: crates/ssh/tests/legacy_hostkey_mpint.rs
 ssh-encoding = { git = "https://github.com/feigeCode/SSH.git", tag = "ssh-encoding/v0.3.0-navop.3" }
 
-# russh 上游（v0.65.1 与 master 现有 ssh-key 0.7.0-rc.12）钉 `rsa = "0.10"`
+# russh 上游（v0.65.2 起）与 ssh-key 0.7.0-rc.12 都钉 `rsa = "0.10"`
 # （即 ^0.10.0，排除预发布版），而 quickjs-jit-stdlib 0.14.2（nsh 宿主的
-# quickjs crypto 模块，当前最新版）要求 `rsa/sha2` 等特性；该特性只存在于
-# rsa 0.10.0 的预发布线（rc.19+），0.10.0 正式版已移除，于是 quickjs 必须
-# 用 rc 版、russh 必须用正式版，二者无法共存。Fork of warp-tech/russh
-# carrying tag `v0.65.1-navop.1`：基于上游 v0.65.1 最新发布（含其安全修复），
-# 仅将 rsa 钉 `=0.10.0-rc.19`、pkcs1 钉 `=0.8.0-rc.5`，附 pkcs1 rc.5 的
-# `RsaPrivateKeyRef` 兼容修复并删 CI workflows；ssh-key 保持上游的
-# 0.7.0-rc.11。等 quickjs-jit-stdlib 跟进 rsa 0.10 正式版后可删除。
+# quickjs crypto 模块，当前最新版）要求 `rsa/sha2` 等特性；该特性只有
+# rsa 0.10.0-rc.19 仍保留为可选依赖，rc.20 起被改为非可选、0.10.0 正式版
+# 已移除，于是 quickjs 必须用 rc.19、russh 必须用正式版，二者无法共存。
+# Fork of warp-tech/russh carrying tag `v0.65.4-navop.1`：基于上游 v0.65.4
+# 最新发布（含 agent / banner / channel 修复），仅将 rsa 钉
+# `=0.10.0-rc.19`、pkcs1 钉 `=0.8.0-rc.5`、ssh-key 回退 `=0.7.0-rc.11`，
+# 附 pkcs1 rc.5 的 `RsaPrivateKeyRef` 兼容修复、rsa rc.19 的
+# `RsaPrivateKey` 别名适配与对应证书解析测试，并删 CI workflows。
+# 等 quickjs-jit-stdlib 跟进 rsa 0.10 正式版后可删除。
 # 验证：cargo check -p ssh 与 crates/ssh 全量测试（含 legacy hostkey 回归）。
-russh = { git = "https://github.com/feigeCode/russh.git", tag = "v0.65.1-navop.1" }
+russh = { git = "https://github.com/feigeCode/russh.git", tag = "v0.65.4-navop.1" }

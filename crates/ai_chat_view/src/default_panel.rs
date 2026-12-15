@@ -118,6 +118,9 @@ pub struct DefaultAgentChatPanel {
     mode: DefaultAgentChatPanelMode,
     view: Option<Entity<AgentChatView>>,
     view_subscription: Option<Subscription>,
+    /// 内层视图的重绘转发：宿主的会话栏观察本面板，事件订阅覆盖不到
+    /// 「后台会话开始/结束」这类只 `notify` 不发事件的变化。
+    view_notify_subscription: Option<Subscription>,
     pending_message: Option<String>,
     pending_system_instruction: Option<String>,
     pending_resource_context: Option<(
@@ -144,6 +147,10 @@ pub struct DefaultAgentChatPanel {
     sidebar_frame_placement: SidebarPlacement,
     tab_closeable: bool,
     workspace_root: Option<std::path::PathBuf>,
+    /// 宿主注入的起手态推广位。与 `workbench_toggles` 同理：内层视图是异步建的，
+    /// 注入可能早于视图存在，所以先暂存、建视图时统一应用。
+    empty_state_promo: Option<crate::empty_state::EmptyStatePromo>,
+    empty_model_guide: Option<crate::input::ComposerModelGuide>,
     /// 工作台外壳注入的侧栏开关。内层视图是异步构建的，注入可能早于视图
     /// 存在——这里暂存，视图建好（含 provider 事件触发的重建）时统一应用。
     workbench_toggles: Option<crate::agent_view::WorkbenchSidebarToggles>,
@@ -154,6 +161,13 @@ pub struct DefaultAgentChatPanel {
     restorable_turns: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// 每个会话留下了整轮 diff 的轮次；与 `restorable_turns` 一样由宿主推送。
     reviewed_turns: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// 内层视图是否已经恢复过「上次用的 ACP 后端」。侧栏面板只在宿主真正
+    /// 展示它之后才恢复，避免后台标签页一构造就拉起 agent 进程。
+    acp_restored: bool,
+    /// 面板是否被宿主真正展示过（侧栏走 `on_sidebar_shown`，工作台天生可见）。
+    shown: bool,
+    /// 内层视图是否正在异步构建，避免重复触发。
+    building: bool,
     error: Option<String>,
 }
 
@@ -281,6 +295,7 @@ impl DefaultAgentChatPanel {
             mode,
             view: None,
             view_subscription: None,
+            view_notify_subscription: None,
             pending_message: None,
             pending_system_instruction: None,
             pending_resource_context: Some((
@@ -305,10 +320,15 @@ impl DefaultAgentChatPanel {
             sidebar_frame_placement: SidebarPlacement::Right,
             tab_closeable: false,
             workspace_root: None,
+            empty_state_promo: None,
+            empty_model_guide: None,
             workbench_toggles: None,
             composer_context_source: None,
             restorable_turns: std::collections::HashMap::new(),
             reviewed_turns: std::collections::HashMap::new(),
+            acp_restored: false,
+            shown: false,
+            building: false,
             error: None,
         };
         panel.subscribe_connection_events(cx);
@@ -326,6 +346,21 @@ impl DefaultAgentChatPanel {
 
     pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
         self.workspace_root = Some(root);
+        self
+    }
+
+    /// 注入起手态推广位（工作台空态里的合作方入口）。
+    ///
+    /// 与 `with_tab_closeable` 一样是构造期注入：内层视图还在异步构建，这次注入会在
+    /// 建视图那一帧被应用。
+    pub fn with_empty_state_promo(mut self, promo: crate::empty_state::EmptyStatePromo) -> Self {
+        self.empty_state_promo = Some(promo);
+        self
+    }
+
+    /// 输入框还没有模型可选时，摆一条宿主给的引导项（点开外部链接）。
+    pub fn with_empty_model_guide(mut self, guide: crate::input::ComposerModelGuide) -> Self {
+        self.empty_model_guide = Some(guide);
         self
     }
 
@@ -568,6 +603,13 @@ impl DefaultAgentChatPanel {
         available_resources: Vec<agent_runtime::ResourceRef>,
         cx: &mut Context<Self>,
     ) {
+        // 始终留一份最新副本：视图被关闭后重建时要拿回同一份上下文。
+        self.pending_resource_context = Some((
+            resources.clone(),
+            mentions.clone(),
+            available_resources.clone(),
+        ));
+        self.pending_resource_catalog = None;
         if let Some(view) = &self.view {
             view.update(cx, |view, cx| {
                 view.set_resource_context_with_catalog(
@@ -577,11 +619,11 @@ impl DefaultAgentChatPanel {
                     cx,
                 );
             });
-        } else {
-            self.pending_resource_context = Some((resources, mentions, available_resources));
-            self.pending_resource_catalog = None;
-            cx.notify();
+        } else if self.shown && !self.building {
+            // 面板已经展示过、视图只是被释放了：上下文就绪后立刻补建视图。
+            self.spawn_build_view(cx);
         }
+        cx.notify();
     }
 
     pub fn set_resource_catalog(
@@ -590,20 +632,21 @@ impl DefaultAgentChatPanel {
         available_resources: Vec<agent_runtime::ResourceRef>,
         cx: &mut Context<Self>,
     ) {
+        // 与 `set_resource_context_with_catalog` 同理：留最新副本供视图重建。
+        if let Some((_, pending_mentions, pending_available_resources)) =
+            self.pending_resource_context.as_mut()
+        {
+            *pending_mentions = mentions.clone();
+            *pending_available_resources = available_resources.clone();
+        } else {
+            self.pending_resource_catalog = Some((mentions.clone(), available_resources.clone()));
+        }
         if let Some(view) = &self.view {
             view.update(cx, |view, cx| {
                 view.set_resource_catalog(mentions, available_resources, cx);
             });
-        } else if let Some((_, pending_mentions, pending_available_resources)) =
-            self.pending_resource_context.as_mut()
-        {
-            *pending_mentions = mentions;
-            *pending_available_resources = available_resources;
-            cx.notify();
-        } else {
-            self.pending_resource_catalog = Some((mentions, available_resources));
-            cx.notify();
         }
+        cx.notify();
     }
 
     pub fn register_code_block_action(&mut self, action: CodeBlockAction, cx: &mut Context<Self>) {
@@ -619,12 +662,43 @@ impl DefaultAgentChatPanel {
         if self.mode != DefaultAgentChatPanelMode::Sidebar {
             return;
         }
-        if let Some(view) = &self.view {
-            view.update(cx, |view, cx| view.on_sidebar_shown(cx));
-        } else {
+        self.shown = true;
+        let Some(view) = self.view.clone() else {
+            // 面板被关闭过（`deactivate` 释放了内层视图），重新展示时重建它；
+            // 建好之后会在构建回调里恢复上次的 ACP 后端。
             self.pending_sidebar_shown = true;
+            if !self.building {
+                self.spawn_build_view(cx);
+            }
             cx.notify();
+            return;
+        };
+        view.update(cx, |view, cx| view.on_sidebar_shown(cx));
+        if !self.acp_restored {
+            self.acp_restored = true;
+            view.update(cx, |view, cx| view.restore_persisted_acp(cx));
         }
+    }
+
+    /// 宿主关闭了 AI 面板：释放内层视图，连带关闭它持有的 ACP 连接与 agent
+    /// 子进程。面板重新展示时由 [`Self::on_sidebar_shown`] 重建视图。
+    pub fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.acp_restored = false;
+        self.shown = false;
+        self.pending_sidebar_shown = false;
+        self.building = false;
+        // 让在途的异步构建失效，避免它在面板关闭后把视图或连接又装回来。
+        self.provider_refresh_generation = self.provider_refresh_generation.wrapping_add(1);
+        if self.view.is_none()
+            && self.view_subscription.is_none()
+            && self.view_notify_subscription.is_none()
+        {
+            return;
+        }
+        self.view = None;
+        self.view_subscription = None;
+        self.view_notify_subscription = None;
+        cx.notify();
     }
 
     pub fn set_sidebar_header_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -704,12 +778,37 @@ impl DefaultAgentChatPanel {
         }
     }
 
+    /// 把焦点交给当前后端的会话输入框；内层视图尚未建好时返回 `false`。
+    pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.view.clone() else {
+            return false;
+        };
+        view.update(cx, |view, cx| view.focus_composer(window, cx));
+        true
+    }
+
     /// 当前可见会话列表；视图尚未建好时为空。
     pub fn session_summaries(&self, cx: &App) -> Vec<SessionSummary> {
         self.view
             .as_ref()
             .map(|view| view.read(cx).session_summaries())
             .unwrap_or_default()
+    }
+
+    /// 该会话此刻是否有一轮在跑；视图尚未建好时为 `false`。
+    pub fn is_session_running(&self, uid: &str, cx: &App) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).is_session_running(uid))
+    }
+
+    /// 标记某个会话「一轮在跑」。会话状态归内层视图，面板只做转发——
+    /// 测试与宿主都可能需要在没有真实轮次时同步这个状态。
+    pub fn set_session_running(&mut self, uid: &str, running: bool, cx: &mut Context<Self>) {
+        if let Some(view) = &self.view {
+            let uid = uid.to_string();
+            view.update(cx, |view, cx| view.set_session_running(&uid, running, cx));
+        }
     }
 
     pub fn current_session_id(&self, cx: &App) -> Option<String> {
@@ -816,6 +915,7 @@ impl DefaultAgentChatPanel {
         else {
             return;
         };
+        self.building = true;
         let mode = self.mode;
         let generation = self.provider_refresh_generation;
         let storage = cx.global::<GlobalStorageState>().storage.clone();
@@ -867,6 +967,12 @@ impl DefaultAgentChatPanel {
                             );
                             if let Some(root) = panel.workspace_root.clone() {
                                 config = config.with_workspace_root(root);
+                            }
+                            if let Some(promo) = panel.empty_state_promo.clone() {
+                                config = config.with_empty_state_promo(promo);
+                            }
+                            if let Some(guide) = panel.empty_model_guide.clone() {
+                                config = config.with_empty_model_guide(guide);
                             }
                             let view = AgentChatView::view_with_config(config, window, cx);
                             let view_subscription =
@@ -939,8 +1045,10 @@ impl DefaultAgentChatPanel {
                                     view.set_system_instruction(Some(instruction), cx);
                                 });
                             }
+                            // 用 clone 而不是 take：视图可能因为关闭面板被释放后
+                            // 再重建，重建时要拿回同一份上下文。
                             if let Some((resources, mentions, available_resources)) =
-                                panel.pending_resource_context.take()
+                                panel.pending_resource_context.clone()
                             {
                                 view.update(cx, |view, cx| {
                                     view.set_resource_context_with_catalog(
@@ -952,7 +1060,7 @@ impl DefaultAgentChatPanel {
                                 });
                             }
                             if let Some((mentions, available_resources)) =
-                                panel.pending_resource_catalog.take()
+                                panel.pending_resource_catalog.clone()
                             {
                                 view.update(cx, |view, cx| {
                                     view.set_resource_catalog(mentions, available_resources, cx);
@@ -996,7 +1104,17 @@ impl DefaultAgentChatPanel {
                             if std::mem::take(&mut panel.pending_sidebar_shown) {
                                 view.update(cx, |view, cx| view.on_sidebar_shown(cx));
                             }
-                            view.update(cx, |view, cx| view.restore_persisted_acp(cx));
+                            // 只有「宿主已经展示过这个面板」才恢复上次的 ACP 后端：
+                            // 后台标签页的侧栏在构造时就会建内层视图，无条件恢复会让
+                            // 每个标签页都悄悄拉起一条 `codex-acp` 进程。视图重建
+                            // （provider 刷新等）时这里必须再恢复一次，否则新的内层
+                            // 视图会退回内置后端。
+                            let restore_acp = panel.mode != DefaultAgentChatPanelMode::Sidebar
+                                || panel.shown;
+                            if restore_acp {
+                                view.update(cx, |view, cx| view.restore_persisted_acp(cx));
+                                panel.acp_restored = true;
+                            }
                             if let Some(refresher) = panel.resource_context_refresher.clone() {
                                 view.update(cx, |view, cx| {
                                     view.set_resource_context_refresher(Some(refresher), cx);
@@ -1007,13 +1125,18 @@ impl DefaultAgentChatPanel {
                                     view.set_context_attachment_provider(Some(provider), cx);
                                 });
                             }
+                            let view_notify_subscription =
+                                cx.observe(&view, |_, _, cx| cx.notify());
                             panel.view = Some(view);
                             panel.view_subscription = Some(view_subscription);
+                            panel.view_notify_subscription = Some(view_notify_subscription);
+                            panel.building = false;
                             panel.error = None;
                             cx.notify();
                         }
                         Err(error) => {
                             tracing::warn!(%error, mode = ?panel.mode, "AI chat panel view build failed");
+                            panel.building = false;
                             panel.error = Some(error.to_string());
                             cx.notify();
                         }

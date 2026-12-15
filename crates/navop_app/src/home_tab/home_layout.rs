@@ -23,6 +23,13 @@ impl TabContent for HomePage {
     fn width_size(&self, _cx: &App) -> Option<Size> {
         Some(Size::Small)
     }
+
+    // 从监控页切回首页时，刚开启的资源监控应立即反映到连接列表，而不用等 60 秒轮询。
+    // 该方法只在 shell feature 下存在，避免 navop-data 等不启用 shell 的构建出现 unused 警告。
+    #[cfg(feature = "shell")]
+    fn on_activate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_host_metrics(cx);
+    }
 }
 
 impl HomePage {
@@ -31,14 +38,16 @@ impl HomePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.connection_layout == ConnectionLayout::Navigation {
+        if AppSettings::global(cx).app_layout == AppLayout::GlobalNavigation {
+            self.sync_sidebar_home_embedded(cx);
             return self.render_navigation_content(window, cx);
         }
+        self.sync_sidebar_home_embedded(cx);
         h_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .child(self.render_sidebar(window, cx))
+            // 应用菜单由 NavopApp 外壳跨页面持有，主页不能重复绘制。
             .child(
                 v_flex()
                     .flex_1()
@@ -59,10 +68,7 @@ impl HomePage {
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .bg(cx
-                                .theme()
-                                .muted
-                                .alpha(AppSettings::global(cx).window_opacity))
+                            .bg(cx.theme().muted)
                             .child(self.render_content_area(window, cx)),
                     ),
             )

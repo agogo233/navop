@@ -12,6 +12,7 @@ use gpui::{App, KeyBinding, Window, actions};
 use gpui_component::dock::ToggleZoom;
 use one_core::keybindings::{action_id, rebind_keybindings};
 use one_core::tab_container::GlobalTabContainer;
+use one_core::tab_navigation::{TabMoveDirection, tab_index_after_move};
 use std::sync::OnceLock;
 
 actions!(
@@ -22,6 +23,9 @@ actions!(
         CloseActiveTab,
         SwitchNextTab,
         SwitchPreviousTab,
+        MoveTabLeft,
+        MoveTabRight,
+        RenameTab,
         QuitApp
     ]
 );
@@ -57,6 +61,9 @@ enum ShortcutAction {
     CloseActiveTab,
     SwitchNextTab,
     SwitchPreviousTab,
+    MoveTabLeft,
+    MoveTabRight,
+    RenameTab,
     QuitApp,
     ToggleZoom,
 }
@@ -69,6 +76,9 @@ fn action_for(id: &str) -> Option<ShortcutAction> {
         action_id::APP_CLOSE_ACTIVE_TAB => Some(ShortcutAction::CloseActiveTab),
         action_id::APP_SWITCH_NEXT_TAB => Some(ShortcutAction::SwitchNextTab),
         action_id::APP_SWITCH_PREVIOUS_TAB => Some(ShortcutAction::SwitchPreviousTab),
+        action_id::APP_MOVE_TAB_LEFT => Some(ShortcutAction::MoveTabLeft),
+        action_id::APP_MOVE_TAB_RIGHT => Some(ShortcutAction::MoveTabRight),
+        action_id::APP_RENAME_TAB => Some(ShortcutAction::RenameTab),
         action_id::APP_QUIT => Some(ShortcutAction::QuitApp),
         action_id::WINDOW_TOGGLE_ZOOM => Some(ShortcutAction::ToggleZoom),
         _ => None,
@@ -97,6 +107,15 @@ fn bindings_for(entry: &crate::actions::ShortcutEntry, cx: &App) -> Vec<KeyBindi
         ShortcutAction::SwitchPreviousTab => {
             rebind_keybindings(cx, entry.action_id, defaults, None, SwitchPreviousTab)
         }
+        ShortcutAction::MoveTabLeft => {
+            rebind_keybindings(cx, entry.action_id, defaults, None, MoveTabLeft)
+        }
+        ShortcutAction::MoveTabRight => {
+            rebind_keybindings(cx, entry.action_id, defaults, None, MoveTabRight)
+        }
+        ShortcutAction::RenameTab => {
+            rebind_keybindings(cx, entry.action_id, defaults, None, RenameTab)
+        }
         ShortcutAction::QuitApp => rebind_keybindings(cx, entry.action_id, defaults, None, QuitApp),
         ShortcutAction::ToggleZoom => {
             rebind_keybindings(cx, entry.action_id, defaults, None, ToggleZoom)
@@ -123,6 +142,19 @@ fn install_action_handlers(cx: &mut App) {
         with_active_window(cx, |window, cx| {
             cycle_tab(TabCycleDirection::Previous, window, cx)
         });
+    });
+    cx.on_action(|_: &MoveTabLeft, cx| {
+        with_active_window(cx, |_window, cx| {
+            move_active_tab(TabMoveDirection::Left, cx)
+        });
+    });
+    cx.on_action(|_: &MoveTabRight, cx| {
+        with_active_window(cx, |_window, cx| {
+            move_active_tab(TabMoveDirection::Right, cx)
+        });
+    });
+    cx.on_action(|_: &RenameTab, cx| {
+        with_active_window(cx, |window, cx| rename_active_tab(window, cx));
     });
     cx.on_action(|_: &QuitApp, cx| {
         let Some(handle) = cx.active_window() else {
@@ -193,6 +225,38 @@ fn cycle_tab(direction: TabCycleDirection, window: &mut Window, cx: &mut App) {
         } else {
             container.set_active_index(next - pinned, window, cx);
         }
+    });
+}
+
+/// 将当前普通标签向左/右移动一位；固定标签不可移动。
+fn move_active_tab(direction: TabMoveDirection, cx: &mut App) {
+    let Some(global) = cx.try_global::<GlobalTabContainer>() else {
+        return;
+    };
+    let container = global.tab_container.clone();
+
+    container.update(cx, |container, cx| {
+        let from_index = container.active_index();
+        let Some(to_index) = tab_index_after_move(
+            from_index,
+            container.tabs().len(),
+            container.is_pinned_tab_active(),
+            direction,
+        ) else {
+            return;
+        };
+        container.move_tab(from_index, to_index, cx);
+    });
+}
+
+/// 启动当前普通标签页的重命名输入框（固定标签页忽略）。
+fn rename_active_tab(window: &mut Window, cx: &mut App) {
+    let Some(global) = cx.try_global::<GlobalTabContainer>() else {
+        return;
+    };
+    let container = global.tab_container.clone();
+    container.update(cx, |container, cx| {
+        container.start_rename_active_tab(window, cx);
     });
 }
 

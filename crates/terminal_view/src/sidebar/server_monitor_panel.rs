@@ -1,6 +1,7 @@
 //! 终端侧边栏服务器监控面板
 
 use anyhow::{Context as _, Result, anyhow};
+use async_trait::async_trait;
 use chrono::Utc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -24,9 +25,13 @@ use one_assets::IconName;
 use one_core::gpui_tokio::Tokio;
 use one_core::storage::get_config_dir;
 use one_ui::{IconButton, IconButtonRole};
+use otp::OtpSecret;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
-use ssh::{ChannelEvent, RusshChannel, SshChannel, SshSessionManager};
+use ssh::{
+    ChannelEvent, KeyboardInteractiveRequest, KeyboardInteractiveResponder,
+    KeyboardInteractiveTarget, RusshChannel, SshAuth, SshChannel, SshSessionManager,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -160,6 +165,9 @@ if df -kP -x tmpfs -x devtmpfs -x overlay >/dev/null 2>&1; then
 fi
 
 echo "network:"
+if [ -r /proc/uptime ]; then
+  emit_number "uptime" "$(cut -d' ' -f1 /proc/uptime)"
+fi
 echo "  interfaces:"
 if [ -d /sys/class/net ]; then
   for nic in /sys/class/net/*; do
@@ -501,9 +509,10 @@ struct ProcessStats {
     top_memory: Vec<ProcessEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetworkTotals {
     interfaces: Vec<NetworkInterfaceTotal>,
+    sampled_at_uptime: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -525,7 +534,14 @@ impl NetworkTotals {
                     tx_total,
                 })
                 .collect(),
+            sampled_at_uptime: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_uptime(mut self, uptime: f64) -> Self {
+        self.sampled_at_uptime = Some(uptime);
+        self
     }
 }
 
@@ -1031,7 +1047,7 @@ impl ServerMonitorPanel {
         }
     }
 
-    fn render_preparing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preparing(&self) -> impl IntoElement {
         v_flex()
             .size_full()
             .items_center()
@@ -1041,7 +1057,7 @@ impl ServerMonitorPanel {
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(self.colors.muted_foreground)
                     .child(t!("ServerMonitor.preparing")),
             )
     }
@@ -1218,7 +1234,7 @@ impl ServerMonitorPanel {
             .unwrap_or_default();
 
         if devices.is_empty() {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         }
 
         v_flex()
@@ -1360,7 +1376,7 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_cpu_chart(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_cpu_chart(&self, _cx: &mut Context<Self>) -> AnyElement {
         let cpu_usage = self
             .current_stats
             .as_ref()
@@ -1369,8 +1385,8 @@ impl ServerMonitorPanel {
         if self.cpu_history.is_empty() {
             return cpu_usage
                 .filter(|usage| !usage.cores.is_empty())
-                .map(|usage| render_cpu_core_grid(&usage.cores, cx))
-                .unwrap_or_else(|| placeholder(t!("ServerMonitor.awaiting_data"), cx));
+                .map(|usage| render_cpu_core_grid(&usage.cores, &self.colors))
+                .unwrap_or_else(|| placeholder(t!("ServerMonitor.awaiting_data"), &self.colors));
         }
 
         cpu_usage
@@ -1378,11 +1394,11 @@ impl ServerMonitorPanel {
             .map(|usage| {
                 v_flex()
                     .gap_3()
-                    .child(render_cpu_history_chart(&self.cpu_history, cx))
-                    .child(render_cpu_core_grid(&usage.cores, cx))
+                    .child(render_cpu_history_chart(&self.cpu_history, &self.colors))
+                    .child(render_cpu_core_grid(&usage.cores, &self.colors))
                     .into_any_element()
             })
-            .unwrap_or_else(|| render_cpu_history_chart(&self.cpu_history, cx))
+            .unwrap_or_else(|| render_cpu_history_chart(&self.cpu_history, &self.colors))
     }
 
     fn render_memory_chart(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1391,7 +1407,7 @@ impl ServerMonitorPanel {
             .as_ref()
             .and_then(|stats| stats.memory.as_ref())
         else {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
         let segments = vec![
@@ -1423,7 +1439,7 @@ impl ServerMonitorPanel {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(self.colors.muted_foreground)
                                     .child(format!(
                                         "{} {}",
                                         segment.label,
@@ -1435,7 +1451,7 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_disk_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_disk_list(&self, _cx: &mut Context<Self>) -> AnyElement {
         let disks = self
             .current_stats
             .as_ref()
@@ -1443,7 +1459,7 @@ impl ServerMonitorPanel {
             .unwrap_or_default();
 
         if disks.is_empty() {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         }
 
         v_flex()
@@ -1459,7 +1475,7 @@ impl ServerMonitorPanel {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(self.colors.muted_foreground)
                                     .child(format!(
                                         "{:.0}% · {}",
                                         disk.percent,
@@ -1469,7 +1485,7 @@ impl ServerMonitorPanel {
                     )
                     .child(
                         Progress::new(SharedString::from(format!("disk-{mount}")))
-                            .color(cx.theme().chart_1)
+                            .color(self.colors.accent)
                             .value(disk.percent as f32),
                     )
             }))
@@ -1478,7 +1494,7 @@ impl ServerMonitorPanel {
 
     fn render_network_chart(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rx_history.is_empty() || self.tx_history.is_empty() {
-            return placeholder(t!("ServerMonitor.awaiting_data"), cx);
+            return placeholder(t!("ServerMonitor.awaiting_data"), &self.colors);
         }
 
         let points = network_history_points(&self.rx_history, &self.tx_history);
@@ -1497,13 +1513,13 @@ impl ServerMonitorPanel {
             .into_any_element()
     }
 
-    fn render_process_lists(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_process_lists(&self, _cx: &mut Context<Self>) -> AnyElement {
         let Some(process) = self
             .current_stats
             .as_ref()
             .and_then(|stats| stats.process.as_ref())
         else {
-            return placeholder(t!("ServerMonitor.unavailable"), cx);
+            return placeholder(t!("ServerMonitor.unavailable"), &self.colors);
         };
 
         h_flex()
@@ -1557,7 +1573,7 @@ impl Render for ServerMonitorPanel {
                             .p_3()
                             .gap_3()
                             .child(if self.preparing {
-                                self.render_preparing(cx).into_any_element()
+                                self.render_preparing().into_any_element()
                             } else if self.monitor_enabled {
                                 self.render_active_monitor_tab(cx)
                             } else {
@@ -1677,16 +1693,13 @@ fn accelerator_environment_text(device: &AcceleratorStats) -> String {
     values.join(" · ")
 }
 
-fn render_cpu_core_grid(
-    cores: &[CpuUsageCore],
-    cx: &mut Context<ServerMonitorPanel>,
-) -> AnyElement {
+fn render_cpu_core_grid(cores: &[CpuUsageCore], colors: &TerminalColors) -> AnyElement {
     v_flex()
         .gap_2()
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(colors.muted_foreground)
                 .child(t!("ServerMonitor.per_core").to_string()),
         )
         .child(
@@ -1707,13 +1720,13 @@ fn render_cpu_core_grid(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(colors.muted_foreground)
                                         .child(format!("{value:.1}%")),
                                 ),
                         )
                         .child(
                             Progress::new(SharedString::from(format!("cpu-core-{label}")))
-                                .color(cx.theme().chart_1)
+                                .color(colors.accent)
                                 .value(value as f32),
                         )
                 })),
@@ -1721,30 +1734,31 @@ fn render_cpu_core_grid(
         .into_any_element()
 }
 
-fn render_cpu_history_chart(values: &[f64], cx: &App) -> AnyElement {
+fn render_cpu_history_chart(values: &[f64], colors: &TerminalColors) -> AnyElement {
     let points = history_points(values);
+    let stroke = colors.accent;
     div()
         .h(px(120.0))
         .child(
             AreaChart::new(points)
                 .x(|point| point.label.clone())
                 .y(|point| point.value)
-                .stroke(cx.theme().chart_1)
+                .stroke(stroke)
                 .fill(linear_gradient(
                     0.0,
-                    linear_color_stop(cx.theme().chart_1.opacity(0.35), 1.0),
-                    linear_color_stop(cx.theme().background.opacity(0.1), 0.0),
+                    linear_color_stop(stroke.opacity(0.35), 1.0),
+                    linear_color_stop(colors.background.opacity(0.1), 0.0),
                 ))
                 // Keep the Y axis stable at 0..100 so idle CPUs still render a visible chart.
                 .y(|point| point.ceiling)
-                .stroke(cx.theme().chart_1.opacity(0.0))
-                .fill(cx.theme().chart_1.opacity(0.0))
+                .stroke(stroke.opacity(0.0))
+                .fill(stroke.opacity(0.0))
                 .tick_margin(history_tick_margin(values.len())),
         )
         .into_any_element()
 }
 
-fn placeholder(message: impl Into<SharedString>, cx: &App) -> AnyElement {
+fn placeholder(message: impl Into<SharedString>, colors: &TerminalColors) -> AnyElement {
     let message: SharedString = message.into();
     div()
         .h(px(72.0))
@@ -1752,7 +1766,7 @@ fn placeholder(message: impl Into<SharedString>, cx: &App) -> AnyElement {
         .items_center()
         .justify_center()
         .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(colors.muted_foreground)
         .child(message)
         .into_any_element()
 }
@@ -1860,11 +1874,16 @@ pub fn sample_network_rates(
         }
     }
 
+    let interval_secs = if interval_secs > 0.0 {
+        interval_secs
+    } else {
+        1.0
+    };
     NetworkRateSample {
         rx_delta,
         tx_delta,
-        rx_bytes_per_sec: rx_delta as f64 / interval_secs.max(1.0),
-        tx_bytes_per_sec: tx_delta as f64 / interval_secs.max(1.0),
+        rx_bytes_per_sec: rx_delta as f64 / interval_secs,
+        tx_bytes_per_sec: tx_delta as f64 / interval_secs,
     }
 }
 
@@ -2137,6 +2156,7 @@ fn parse_network_totals(section: &BTreeMap<String, String>) -> NetworkTotals {
                 })
             })
             .collect(),
+        sampled_at_uptime: section.get("uptime").and_then(|value| parse_f64(value)),
     }
 }
 
@@ -2275,6 +2295,447 @@ async fn collect_remote_stats(
     }
 }
 
+/// 首页等非终端场景看到的一份远端资源占用快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostResourceUsage {
+    pub os_name: Option<String>,
+    pub cpu_cores: Option<usize>,
+    pub cpu_percent: Option<f64>,
+    pub memory_total_kib: Option<u64>,
+    pub memory_percent: Option<f64>,
+    pub disk_total_kib: Option<u64>,
+    pub disk_percent: Option<f64>,
+    pub network_rx_bytes_per_sec: Option<f64>,
+    pub network_tx_bytes_per_sec: Option<f64>,
+}
+
+impl HostResourceUsage {
+    /// 生成卡片上的一行摘要；所有指标都拿不到时返回 None。
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(cpu) = self.cpu_percent {
+            parts.push(format!("CPU {cpu:.0}%"));
+        }
+        if let Some(memory) = self.memory_percent {
+            parts.push(format!("内存 {memory:.0}%"));
+        }
+        if let Some(disk) = self.disk_percent {
+            parts.push(format!("磁盘 {disk:.0}%"));
+        }
+        if let (Some(rx), Some(tx)) = (self.network_rx_bytes_per_sec, self.network_tx_bytes_per_sec)
+        {
+            parts.push(format!(
+                "网速 ↑{} ↓{}",
+                format_bytes_per_sec(tx),
+                format_bytes_per_sec(rx)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+/// 监控页展示的单个挂载点信息。
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostDiskUsage {
+    pub filesystem: String,
+    pub mount: String,
+    pub size_kib: u64,
+    pub available_kib: u64,
+    pub percent: f64,
+}
+
+/// 监控页使用的一份完整远端资源快照。
+///
+/// 与首页的 [`HostResourceUsage`] 不同，这里保留内存构成、逐挂载点磁盘信息、
+/// 逻辑核心数和进程数，供独立监控页绘制多指标卡片。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostMonitorSnapshot {
+    pub os_name: Option<String>,
+    pub uptime_seconds: Option<f64>,
+    pub cpu_percent: Option<f64>,
+    pub cpu_cores: Vec<CpuUsageCore>,
+    pub memory_total_kib: Option<u64>,
+    pub memory_used_kib: Option<u64>,
+    pub memory_free_kib: Option<u64>,
+    pub memory_cached_kib: Option<u64>,
+    pub disks: Vec<HostDiskUsage>,
+    pub network_rx_bytes_per_sec: Option<f64>,
+    pub network_tx_bytes_per_sec: Option<f64>,
+    pub process_count: Option<u64>,
+    pub accelerators: Vec<AcceleratorStats>,
+}
+
+impl HostMonitorSnapshot {
+    pub fn memory_percent(&self) -> Option<f64> {
+        let total = self.memory_total_kib?;
+        let used = self.memory_used_kib?;
+        if total == 0 {
+            return None;
+        }
+        Some(used as f64 * 100.0 / total as f64)
+    }
+
+    pub fn cpu_core_count(&self) -> Option<usize> {
+        (!self.cpu_cores.is_empty()).then_some(self.cpu_cores.len())
+    }
+}
+
+/// 独立监控页使用的长连接采集会话。
+///
+/// 第一次采样会连续读取两次 CPU/网络计数，以便立即得到有意义的占用率；
+/// 后续采样复用同一 SSH 会话，并由调用方按页面刷新间隔驱动。
+pub struct HostMonitorSession {
+    session_manager: Arc<SshSessionManager>,
+    session_id: String,
+    previous_cpu: Option<Vec<CpuSnapshot>>,
+    previous_network: Option<NetworkTotals>,
+    prepared: bool,
+}
+
+impl HostMonitorSession {
+    pub fn new(mut config: crate::SshTerminalConfig, keyboard_interactive: bool) -> Self {
+        if keyboard_interactive {
+            let responder = HostMonitorMfaResponder {
+                target_password: password_from_ssh_auth(&config.ssh_config.auth),
+                jump_password: config
+                    .ssh_config
+                    .jump_server
+                    .as_ref()
+                    .and_then(|jump| password_from_ssh_auth(&jump.auth)),
+                otp: config.otp.clone(),
+            };
+            config.ssh_config.keyboard_interactive_responder =
+                Some(Arc::new(responder) as Arc<dyn KeyboardInteractiveResponder>);
+        }
+        Self {
+            session_manager: Arc::new(SshSessionManager::new(config.ssh_config)),
+            session_id: format!("host-monitor-{}", Utc::now().timestamp_millis()),
+            previous_cpu: None,
+            previous_network: None,
+            prepared: false,
+        }
+    }
+
+    pub async fn sample(&mut self) -> Result<HostMonitorSnapshot> {
+        if !self.prepared {
+            let first =
+                refresh_remote_stats(self.session_manager.clone(), &self.session_id, true).await?;
+            self.remember(&first);
+            self.prepared = true;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let stats =
+            refresh_remote_stats(self.session_manager.clone(), &self.session_id, false).await?;
+        let cpu_usage = self
+            .previous_cpu
+            .as_ref()
+            .map(|previous| sample_cpu_usage(previous, &stats.cpu_snapshots));
+        let network_rate = match (
+            self.previous_network.as_ref(),
+            stats.network_totals.as_ref(),
+        ) {
+            (Some(previous), Some(current)) => network_sampling_interval(previous, current)
+                .map(|interval| sample_network_rates(previous, current, interval)),
+            _ => None,
+        };
+        let snapshot =
+            build_host_monitor_snapshot(&stats, cpu_usage.as_ref(), network_rate.as_ref());
+        self.remember(&stats);
+        Ok(snapshot)
+    }
+
+    pub async fn disconnect(&self) {
+        let _ = self.session_manager.disconnect().await;
+    }
+
+    fn remember(&mut self, stats: &ServerStats) {
+        if !stats.cpu_snapshots.is_empty() {
+            self.previous_cpu = Some(stats.cpu_snapshots.clone());
+        }
+        if let Some(network) = &stats.network_totals {
+            self.previous_network = Some(network.clone());
+        }
+    }
+}
+
+struct HostMonitorMfaResponder {
+    target_password: Option<String>,
+    jump_password: Option<String>,
+    otp: Option<OtpSecret>,
+}
+
+impl HostMonitorMfaResponder {
+    fn auto_answers(&self, request: &KeyboardInteractiveRequest) -> Option<Vec<String>> {
+        let password = match request.target {
+            KeyboardInteractiveTarget::JumpServer => self.jump_password.as_deref(),
+            KeyboardInteractiveTarget::TargetServer => self.target_password.as_deref(),
+        };
+        ssh::auto_answer_keyboard_interactive(
+            request,
+            self.otp.as_ref(),
+            password,
+            0,
+            otp::current_unix_seconds(),
+        )
+        .or_else(|| request.prompts.is_empty().then(Vec::new))
+        .or_else(|| {
+            let password = password?;
+            (!request.prompts.is_empty()
+                && request
+                    .prompts
+                    .iter()
+                    .all(|prompt| ssh::is_password_prompt(&prompt.prompt)))
+            .then(|| vec![password.to_string(); request.prompts.len()])
+        })
+    }
+}
+
+#[async_trait]
+impl KeyboardInteractiveResponder for HostMonitorMfaResponder {
+    async fn respond(&self, request: KeyboardInteractiveRequest) -> Result<Vec<String>> {
+        let answers = self.auto_answers(&request);
+        tracing::debug!(
+            target = ?request.target,
+            otp_configured = self.otp.is_some(),
+            password_configured = match request.target {
+                KeyboardInteractiveTarget::JumpServer => self.jump_password.is_some(),
+                KeyboardInteractiveTarget::TargetServer => self.target_password.is_some(),
+            },
+            prompts = ?request
+                .prompts
+                .iter()
+                .map(|prompt| prompt.prompt.as_str())
+                .collect::<Vec<_>>(),
+            auto_answered = answers.is_some(),
+            "host monitor keyboard-interactive request"
+        );
+        answers.ok_or_else(|| {
+            anyhow!("keyboard-interactive authentication requires unsupported manual input")
+        })
+    }
+}
+
+fn password_from_ssh_auth(auth: &SshAuth) -> Option<String> {
+    match auth {
+        SshAuth::Password(password) if !password.is_empty() => Some(password.clone()),
+        SshAuth::Chain(steps) => steps.iter().find_map(password_from_ssh_auth),
+        _ => None,
+    }
+}
+
+fn build_host_monitor_snapshot(
+    stats: &ServerStats,
+    cpu_usage: Option<&CpuUsageSample>,
+    network_rate: Option<&NetworkRateSample>,
+) -> HostMonitorSnapshot {
+    HostMonitorSnapshot {
+        os_name: stats.os.as_ref().map(|os| os.pretty_name.clone()),
+        uptime_seconds: stats.time.as_ref().and_then(|time| time.uptime_seconds),
+        cpu_percent: cpu_usage.map(|sample| sample.total_percent),
+        cpu_cores: cpu_usage
+            .map(|sample| sample.cores.clone())
+            .unwrap_or_default(),
+        memory_total_kib: stats.memory.as_ref().map(|memory| memory.total),
+        memory_used_kib: stats.memory.as_ref().map(|memory| memory.used),
+        memory_free_kib: stats.memory.as_ref().map(|memory| memory.free),
+        memory_cached_kib: stats.memory.as_ref().map(|memory| memory.buffcache),
+        disks: stats
+            .disks
+            .iter()
+            .map(|disk| HostDiskUsage {
+                filesystem: disk.fs.clone(),
+                mount: disk.mount.clone(),
+                size_kib: disk.size,
+                available_kib: disk.available,
+                percent: disk.percent,
+            })
+            .collect(),
+        network_rx_bytes_per_sec: network_rate.map(|rate| rate.rx_bytes_per_sec),
+        network_tx_bytes_per_sec: network_rate.map(|rate| rate.tx_bytes_per_sec),
+        process_count: stats.process.as_ref().map(|process| process.all),
+        accelerators: stats.accelerators.clone(),
+    }
+}
+
+#[derive(Default)]
+struct ProbeSample {
+    uptime: Option<f64>,
+    cpu_snapshots: Vec<CpuSnapshot>,
+    network_totals: NetworkTotals,
+}
+
+/// 用一次性后台 SSH 会话采集远端资源占用（#279）。
+///
+/// 采集结束后立即断开，不占用终端页签；失败时把错误原样返回，
+/// 由调用方决定是重试还是静默降级。
+pub async fn probe_host_resource_usage(
+    ssh_config: ssh::SshConnectConfig,
+) -> Result<HostResourceUsage> {
+    let session_manager = Arc::new(SshSessionManager::new(ssh_config));
+    let session_id = format!("host-metrics-{}", Utc::now().timestamp_millis());
+    let payload = collect_remote_stats(session_manager.clone(), &session_id).await;
+    let parsed = payload.and_then(|payload| parse_server_stats(&payload));
+    let stats = parsed?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let next_sample = collect_probe_sample(session_manager.clone())
+        .await
+        .ok()
+        .unwrap_or_default();
+    session_manager.disconnect().await.ok();
+    let cpu_percent = (stats.cpu_snapshots.iter().any(|item| item.name == "cpu")
+        && next_sample
+            .cpu_snapshots
+            .iter()
+            .any(|item| item.name == "cpu"))
+    .then(|| sample_cpu_usage(&stats.cpu_snapshots, &next_sample.cpu_snapshots).total_percent);
+    let network_rate = stats.network_totals.as_ref().and_then(|previous| {
+        network_sampling_interval(previous, &next_sample.network_totals).map(|interval_secs| {
+            sample_network_rates(previous, &next_sample.network_totals, interval_secs)
+        })
+    });
+    let disk_total_kib = stats
+        .disks
+        .iter()
+        .find(|disk| disk.mount == "/")
+        .map(|disk| disk.size)
+        .or_else(|| stats.disks.iter().map(|disk| disk.size).max());
+    Ok(HostResourceUsage {
+        os_name: stats.os.as_ref().map(|os| os.pretty_name.clone()),
+        cpu_cores: stats
+            .cpu_usage
+            .as_ref()
+            .map(|sample| sample.cores.len())
+            .filter(|cores| *cores > 0)
+            .or_else(|| {
+                let cores = stats
+                    .cpu_snapshots
+                    .iter()
+                    .filter(|snapshot| {
+                        snapshot.name != "cpu"
+                            && snapshot
+                                .name
+                                .strip_prefix("cpu")
+                                .is_some_and(|suffix| !suffix.is_empty())
+                    })
+                    .count();
+                (cores > 0).then_some(cores)
+            }),
+        cpu_percent,
+        memory_total_kib: stats.memory.as_ref().map(|memory| memory.total),
+        memory_percent: stats.memory.as_ref().map(|memory| memory.used_percent()),
+        disk_total_kib,
+        disk_percent: stats.disks.iter().map(|disk| disk.percent).reduce(f64::max),
+        network_rx_bytes_per_sec: network_rate.as_ref().map(|sample| sample.rx_bytes_per_sec),
+        network_tx_bytes_per_sec: network_rate.as_ref().map(|sample| sample.tx_bytes_per_sec),
+    })
+}
+
+async fn collect_probe_sample(session_manager: Arc<SshSessionManager>) -> Result<ProbeSample> {
+    let output = exec_capture(
+        &session_manager,
+        r#"
+if [ -r /proc/uptime ]; then
+  printf 'uptime %s\n' "$(cut -d' ' -f1 /proc/uptime)"
+fi
+awk '/^cpu[0-9]* / { total = $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 + $10 + $11; print "cpu", $1, $2, $4, $5, total }' /proc/stat
+if [ -d /sys/class/net ]; then
+  for nic in /sys/class/net/*; do
+    name="$(basename "$nic")"
+    case "$name" in
+      lo|docker0|veth*|br-*) continue ;;
+    esac
+    [ -r "$nic/statistics/rx_bytes" ] || continue
+    printf 'network %s %s %s\n' "$name" "$(cat "$nic/statistics/rx_bytes")" "$(cat "$nic/statistics/tx_bytes")"
+  done
+fi
+"#,
+    )
+    .await?;
+    Ok(parse_probe_sample_output(&output))
+}
+
+fn parse_probe_sample_output(output: &str) -> ProbeSample {
+    let mut sample = ProbeSample::default();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("uptime") => {
+                sample.uptime = fields.next().and_then(|value| value.parse().ok());
+            }
+            Some("cpu") => {
+                let Some(name) = fields.next() else {
+                    continue;
+                };
+                let Some(load_user) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(load_system) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(load_idle) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(load_total) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                sample.cpu_snapshots.push(CpuSnapshot {
+                    name: name.to_string(),
+                    load_user,
+                    load_system,
+                    load_idle,
+                    load_total,
+                });
+            }
+            Some("network") => {
+                let Some(name) = fields.next() else {
+                    continue;
+                };
+                let Some(rx_total) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                let Some(tx_total) = fields.next().and_then(|value| value.parse().ok()) else {
+                    continue;
+                };
+                sample
+                    .network_totals
+                    .interfaces
+                    .push(NetworkInterfaceTotal {
+                        name: name.to_string(),
+                        rx_total,
+                        tx_total,
+                    });
+            }
+            _ => {}
+        }
+    }
+    sample.network_totals.sampled_at_uptime = sample.uptime;
+    sample
+}
+
+#[cfg(test)]
+fn parse_cpu_snapshot_output(output: &str) -> Vec<CpuSnapshot> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some(CpuSnapshot {
+                name: fields.next()?.to_string(),
+                load_user: fields.next()?.parse().ok()?,
+                load_system: fields.next()?.parse().ok()?,
+                load_idle: fields.next()?.parse().ok()?,
+                load_total: fields.next()?.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+fn network_sampling_interval(previous: &NetworkTotals, current: &NetworkTotals) -> Option<f64> {
+    let previous_uptime = previous.sampled_at_uptime?;
+    let current_uptime = current.sampled_at_uptime?;
+    (current_uptime > previous_uptime).then_some(current_uptime - previous_uptime)
+}
+
 /// 执行简单远端命令（不推送脚本），用于 legacy 清理等 best-effort 场景。
 async fn exec_capture(session_manager: &Arc<SshSessionManager>, command: &str) -> Result<String> {
     let mut channel = session_manager.open_channel().await?;
@@ -2397,11 +2858,259 @@ fn format_bytes_per_sec(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceleratorVendor, CpuSnapshot, HistoryLimit, MemoryStats, NetworkTotals, ProcessEntry,
-        REMOTE_MONITOR_SCRIPT, build_collect_command, build_legacy_cleanup_command, history_points,
-        history_tick_margin, parse_server_stats, push_history_point, sample_cpu_usage,
+        AcceleratorVendor, CpuSnapshot, HistoryLimit, HostMonitorMfaResponder, HostResourceUsage,
+        MemoryStats, NetworkRateSample, NetworkTotals, ProcessEntry, REMOTE_MONITOR_SCRIPT,
+        build_collect_command, build_host_monitor_snapshot, build_legacy_cleanup_command,
+        history_points, history_tick_margin, network_sampling_interval, parse_cpu_snapshot_output,
+        parse_probe_sample_output, parse_server_stats, push_history_point, sample_cpu_usage,
         sample_network_rates, split_sections,
     };
+
+    #[test]
+    fn host_resource_usage_summary_skips_missing_metrics() {
+        assert_eq!(
+            HostResourceUsage {
+                os_name: None,
+                cpu_cores: None,
+                cpu_percent: Some(12.4),
+                memory_total_kib: None,
+                memory_percent: None,
+                disk_total_kib: None,
+                disk_percent: Some(51.6),
+                network_rx_bytes_per_sec: None,
+                network_tx_bytes_per_sec: None,
+            }
+            .summary()
+            .as_deref(),
+            Some("CPU 12% · 磁盘 52%")
+        );
+        assert_eq!(
+            HostResourceUsage {
+                os_name: None,
+                cpu_cores: None,
+                cpu_percent: None,
+                memory_total_kib: None,
+                memory_percent: None,
+                disk_total_kib: None,
+                disk_percent: None,
+                network_rx_bytes_per_sec: None,
+                network_tx_bytes_per_sec: None,
+            }
+            .summary(),
+            None
+        );
+    }
+
+    #[test]
+    fn host_resource_usage_summary_includes_network_rates() {
+        assert_eq!(
+            HostResourceUsage {
+                os_name: None,
+                cpu_cores: None,
+                cpu_percent: None,
+                memory_total_kib: None,
+                memory_percent: None,
+                disk_total_kib: None,
+                disk_percent: None,
+                network_rx_bytes_per_sec: Some(3_000.0),
+                network_tx_bytes_per_sec: Some(1_536.0),
+            }
+            .summary()
+            .as_deref(),
+            Some("网速 ↑1.5K/s ↓2.9K/s")
+        );
+    }
+
+    #[test]
+    fn host_monitor_snapshot_projects_rich_stats_for_dashboard() {
+        let stats = parse_server_stats(
+            r#"
+meta:
+  supported: true
+os:
+  type: Linux
+  prettyName: Ubuntu 24.04 LTS
+time:
+  timestamp: 100
+  uptimeSeconds: 7200
+cpu:
+  snapshot:
+    - name: "cpu"
+      loadUser: 130
+      loadSystem: 60
+      loadIdle: 910
+      loadTotal: 1100
+    - name: "cpu0"
+      loadUser: 70
+      loadSystem: 30
+      loadIdle: 450
+      loadTotal: 550
+memory:
+  total: 8192
+  free: 1024
+  used: 4096
+  buffcache: 3072
+  swapTotal: 0
+  swapUsed: 0
+  swapFree: 0
+fsSize:
+  - fs: "/dev/nvme0n1p2"
+    size: 1048576
+    available: 524288
+    percent: "50%"
+    mount: "/"
+  - fs: "/dev/nvme0n1p3"
+    size: 2097152
+    available: 419430
+    percent: "80%"
+    mount: "/data"
+network:
+  uptime: 7200
+  interfaces:
+    - name: "eth0"
+      rxBytesTotal: 9000
+      txBytesTotal: 7000
+process:
+  all: 142
+  running: 3
+  blocked: 1
+  sleeping: 138
+"#,
+        )
+        .expect("dashboard payload should parse");
+        let cpu = sample_cpu_usage(
+            &[
+                CpuSnapshot::new("cpu", 100, 40, 860, 1000),
+                CpuSnapshot::new("cpu0", 50, 20, 430, 500),
+            ],
+            &stats.cpu_snapshots,
+        );
+        let network = NetworkRateSample {
+            rx_delta: 2_000,
+            tx_delta: 1_000,
+            rx_bytes_per_sec: 2_000.0,
+            tx_bytes_per_sec: 1_000.0,
+        };
+
+        let snapshot = build_host_monitor_snapshot(&stats, Some(&cpu), Some(&network));
+
+        assert_eq!(snapshot.os_name.as_deref(), Some("Ubuntu 24.04 LTS"));
+        assert_eq!(snapshot.uptime_seconds, Some(7200.0));
+        assert_eq!(snapshot.cpu_percent, Some(50.0));
+        assert_eq!(snapshot.cpu_cores.len(), 1);
+        assert_eq!(snapshot.memory_total_kib, Some(8192));
+        assert_eq!(snapshot.memory_used_kib, Some(4096));
+        assert_eq!(snapshot.disks.len(), 2);
+        assert_eq!(snapshot.disks[1].mount, "/data");
+        assert_eq!(snapshot.disks[1].percent, 80.0);
+        assert_eq!(snapshot.network_rx_bytes_per_sec, Some(2_000.0));
+        assert_eq!(snapshot.network_tx_bytes_per_sec, Some(1_000.0));
+        assert_eq!(snapshot.process_count, Some(142));
+    }
+
+    #[test]
+    fn monitor_mfa_responder_auto_answers_password_and_totp() {
+        let responder = HostMonitorMfaResponder {
+            target_password: Some("tester-pass".to_string()),
+            jump_password: None,
+            otp: Some(
+                otp::OtpSecret::from_base32("JBSWY3DPEHPK3PXP")
+                    .expect("test OTP secret should parse"),
+            ),
+        };
+        let request = ssh::KeyboardInteractiveRequest {
+            target: ssh::KeyboardInteractiveTarget::TargetServer,
+            name: "Keyboard-interactive authentication".to_string(),
+            instructions: String::new(),
+            prompts: vec![
+                ssh::KeyboardInteractivePrompt {
+                    prompt: "Password:".to_string(),
+                    echo: false,
+                },
+                ssh::KeyboardInteractivePrompt {
+                    prompt: "Verification code:".to_string(),
+                    echo: false,
+                },
+            ],
+        };
+
+        let answers = responder
+            .auto_answers(&request)
+            .expect("password + TOTP prompts should be answered automatically");
+
+        assert_eq!(answers[0], "tester-pass");
+        assert_eq!(answers[1].len(), 6);
+        assert!(answers[1].chars().all(|ch| ch.is_ascii_digit()));
+
+        let password_only = ssh::KeyboardInteractiveRequest {
+            target: ssh::KeyboardInteractiveTarget::TargetServer,
+            name: "Keyboard-interactive authentication".to_string(),
+            instructions: String::new(),
+            prompts: vec![ssh::KeyboardInteractivePrompt {
+                prompt: "Password: ".to_string(),
+                echo: false,
+            }],
+        };
+        assert_eq!(
+            responder.auto_answers(&password_only),
+            Some(vec!["tester-pass".to_string()])
+        );
+
+        let continuation = ssh::KeyboardInteractiveRequest {
+            target: ssh::KeyboardInteractiveTarget::TargetServer,
+            name: "Keyboard-interactive authentication".to_string(),
+            instructions: String::new(),
+            prompts: Vec::new(),
+        };
+        assert_eq!(responder.auto_answers(&continuation), Some(Vec::new()));
+    }
+
+    #[test]
+    fn host_metrics_cpu_snapshot_parser_reads_total_and_cores() {
+        let snapshots = parse_cpu_snapshot_output(
+            "cpu 100 40 860 1000\ncpu0 50 20 430 500\ncpu1 50 20 430 500\n",
+        );
+
+        assert_eq!(snapshots.len(), 3);
+        assert_eq!(snapshots[0].name, "cpu");
+        assert_eq!(snapshots[0].load_user, 100);
+        assert_eq!(snapshots[0].load_system, 40);
+        assert_eq!(snapshots[0].load_idle, 860);
+        assert_eq!(snapshots[0].load_total, 1000);
+    }
+
+    #[test]
+    fn probe_sample_parser_reads_cpu_network_and_remote_uptime() {
+        let sample = parse_probe_sample_output(
+            "uptime 123.25\ncpu cpu 100 40 860 1000\ncpu cpu0 50 20 430 500\nnetwork eth0 4000 5000\nnetwork ens5 8000 9000\n",
+        );
+
+        assert_eq!(sample.uptime, Some(123.25));
+        assert_eq!(sample.cpu_snapshots.len(), 2);
+        assert_eq!(sample.cpu_snapshots[0].name, "cpu");
+        assert_eq!(sample.network_totals.interfaces.len(), 2);
+        assert_eq!(sample.network_totals.interfaces[1].name, "ens5");
+        assert_eq!(sample.network_totals.interfaces[1].rx_total, 8000);
+        assert_eq!(sample.network_totals.interfaces[1].tx_total, 9000);
+        assert_eq!(sample.network_totals.sampled_at_uptime, Some(123.25));
+    }
+
+    #[test]
+    fn network_sampling_interval_uses_remote_uptime_fraction() {
+        let previous = NetworkTotals::new(vec![("eth0", 1_000, 2_000)]).with_uptime(10.25);
+        let current = NetworkTotals::new(vec![("eth0", 1_150, 2_300)]).with_uptime(10.5);
+
+        assert_eq!(network_sampling_interval(&previous, &current), Some(0.25));
+    }
+
+    #[test]
+    fn host_probe_samples_rediscover_network_totals_with_uptime() {
+        let source = include_str!("server_monitor_panel.rs");
+
+        assert!(REMOTE_MONITOR_SCRIPT.contains(r#"emit_number "uptime""#));
+        assert!(source.contains(r#"'network %s %s %s\n'"#));
+        assert!(source.contains("network_sampling_interval"));
+    }
 
     #[test]
     fn split_sections_parses_nested_monitor_document() {
@@ -2645,6 +3354,17 @@ accelerators:
     }
 
     #[test]
+    fn sample_network_rates_preserves_subsecond_probe_interval() {
+        let previous = NetworkTotals::new(vec![("eth0", 1_000, 2_000)]);
+        let current = NetworkTotals::new(vec![("eth0", 1_250, 2_500)]);
+
+        let sampled = sample_network_rates(&previous, &current, 0.25);
+
+        assert_eq!(sampled.rx_bytes_per_sec, 1_000.0);
+        assert_eq!(sampled.tx_bytes_per_sec, 2_000.0);
+    }
+
+    #[test]
     fn push_history_point_keeps_latest_points_only() {
         let mut history = vec![10.0, 20.0, 30.0];
 
@@ -2710,5 +3430,32 @@ accelerators:
             "不得保留向远端部署 collect.sh 的写入逻辑"
         );
         assert!(source.contains("sh -s"), "采集必须走 sh -s 会话推送");
+    }
+
+    /// 监控面板是终端侧边栏的一部分，内联文字必须用终端配色：
+    /// 浅色应用主题 + 深色终端主题时，应用主题的 muted_foreground 会落在
+    /// 深色卡片上变成低对比度的灰字（用户反馈的「侧边栏主题色错乱」）。
+    #[test]
+    fn neutral_text_uses_terminal_colors() {
+        // 断言只看 UI 源码段，避免把测试里的字面量自身算成命中。
+        let source = include_str!("server_monitor_panel.rs");
+        let source = source.split("\nmod tests {").next().unwrap_or(source);
+        assert!(
+            !source.contains("text_color(cx.theme().muted_foreground)"),
+            "次要文字应使用 TerminalColors.muted_foreground"
+        );
+        assert!(
+            source.contains(
+                "fn placeholder(message: impl Into<SharedString>, colors: &TerminalColors)"
+            )
+        );
+        assert!(
+            source.contains(
+                "fn render_cpu_core_grid(cores: &[CpuUsageCore], colors: &TerminalColors)"
+            )
+        );
+        assert!(
+            source.contains("fn render_cpu_history_chart(values: &[f64], colors: &TerminalColors)")
+        );
     }
 }

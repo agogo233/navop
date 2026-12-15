@@ -4,12 +4,17 @@
 //! several requests concurrently.
 
 use super::*;
-use russh_sftp::protocol::{Data, File, Handle, Name, Status, Version};
+use russh_sftp::protocol::{Data, File, Handle, Name, SftpHandle, Status, Version};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type ActivePaths = Arc<StdMutex<HashSet<String>>>;
 type MaxPaths = Arc<AtomicUsize>;
+
+/// 测试里 handle 由远端路径生成，统一按 UTF-8 还原成 HashMap 的键。
+fn handle_key(handle: SftpHandle) -> String {
+    String::from_utf8(handle.into_bytes()).expect("fake server handle is utf-8")
+}
 
 struct FakeDirectoryServer {
     files: Vec<(String, Vec<u8>)>,
@@ -61,13 +66,18 @@ impl russh_sftp::server::Handler for FakeDirectoryServer {
         path: String,
     ) -> impl Future<Output = std::result::Result<Handle, Self::Error>> + Send {
         self.listed = false;
-        async move { Ok(Handle { id, handle: path }) }
+        async move {
+            Ok(Handle {
+                id,
+                handle: path.into(),
+            })
+        }
     }
 
     fn readdir(
         &mut self,
         id: u32,
-        _handle: String,
+        _handle: SftpHandle,
     ) -> impl Future<Output = std::result::Result<Name, Self::Error>> + Send {
         let result = if self.listed {
             Err(StatusCode::Eof)
@@ -104,7 +114,7 @@ impl russh_sftp::server::Handler for FakeDirectoryServer {
         async move {
             Ok(Handle {
                 id,
-                handle: filename,
+                handle: filename.into(),
             })
         }
     }
@@ -112,11 +122,15 @@ impl russh_sftp::server::Handler for FakeDirectoryServer {
     fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> impl Future<Output = std::result::Result<Data, Self::Error>> + Send {
-        let data = self.contents.get(&handle).cloned().unwrap_or_default();
+        let data = self
+            .contents
+            .get(&handle_key(handle))
+            .cloned()
+            .unwrap_or_default();
         async move {
             let start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
@@ -132,12 +146,13 @@ impl russh_sftp::server::Handler for FakeDirectoryServer {
     fn close(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
     ) -> impl Future<Output = std::result::Result<Status, Self::Error>> + Send {
+        let key = handle_key(handle);
         self.active_paths
             .lock()
             .expect("active path lock")
-            .remove(&handle);
+            .remove(&key);
         async move {
             Ok(Status {
                 id,
@@ -217,11 +232,15 @@ async fn directory_download_overlaps_small_files_and_keeps_progress_monotonic() 
 }
 
 #[tokio::test]
-async fn directory_download_rejects_server_names_that_escape_the_local_root() {
-    let files = vec![(
-        "../outside.txt".to_string(),
-        b"malicious remote content".to_vec(),
-    )];
+async fn directory_download_skips_server_names_that_escape_the_local_root() {
+    // 坏条目只跳过：整目录下载不能因为它失败，也不能把它落到本地。
+    let files = vec![
+        (
+            "../outside.txt".to_string(),
+            b"malicious remote content".to_vec(),
+        ),
+        ("ok.txt".to_string(), b"legitimate remote content".to_vec()),
+    ];
     let (metadata_server, _) = FakeDirectoryServer::new(files.clone());
     let (metadata_client, metadata_server_stream) = tokio::io::duplex(1024 * 1024);
     russh_sftp::server::run(metadata_server_stream, metadata_server).await;
@@ -255,13 +274,25 @@ async fn directory_download_rejects_server_names_that_escape_the_local_root() {
         )
         .await;
 
-    assert!(
-        result.is_err(),
-        "a server-controlled parent component must abort the download"
-    );
+    result.expect("坏条目必须被跳过，而不是让整个目录下载失败");
     assert_eq!(
         b"original local content".as_slice(),
         std::fs::read(&outside).expect("outside sentinel must still exist"),
         "the download must never write outside the selected local directory"
+    );
+    assert_eq!(
+        b"legitimate remote content".as_slice(),
+        std::fs::read(chosen.join("ok.txt")).expect("legitimate entries must still download"),
+        "跳过坏条目不能影响其它文件"
+    );
+    let landed: Vec<String> = std::fs::read_dir(&chosen)
+        .expect("read chosen directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        vec!["ok.txt".to_string()],
+        landed,
+        "malicious entries must never be materialized"
     );
 }

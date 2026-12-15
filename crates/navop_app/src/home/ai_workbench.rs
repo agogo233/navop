@@ -17,6 +17,42 @@ use workspace_explorer::{
 
 use super::ai_workbench_composer::{composer_context_source, refresh_composer_git};
 
+/// 起手态的赞助商入口：只在工作台空态里出现，点开就是注册领额度页。
+///
+/// 文案与地址都从 [`crate::settings::sponsor_presets`] 取，和设置页的推荐卡片同源，
+/// 避免两处各写一份链接。
+fn infistar_promo() -> ai_chat_view::EmptyStatePromo {
+    ai_chat_view::EmptyStatePromo {
+        id: "infistar".into(),
+        title: rust_i18n::t!("Home.workbench_sponsor_title")
+            .to_string()
+            .into(),
+        description: rust_i18n::t!("Home.workbench_sponsor_description")
+            .to_string()
+            .into(),
+        action_label: rust_i18n::t!("Home.workbench_sponsor_action")
+            .to_string()
+            .into(),
+        url: crate::settings::sponsor_presets::INFISTAR
+            .api_key_url
+            .into(),
+    }
+}
+
+/// 输入框还没有模型可选时的引导项：紧挨着「选择模型」的位置放合作方入口。
+///
+/// 和空态推广位同源（[`infistar_promo`]），只是位置更贴近用户真正去点模型的地方。
+fn infistar_model_guide() -> ai_chat_view::ComposerModelGuide {
+    ai_chat_view::ComposerModelGuide::new(
+        "infistar",
+        rust_i18n::t!("Home.workbench_sponsor_chip").to_string(),
+        crate::settings::sponsor_presets::INFISTAR
+            .api_key_url
+            .to_string(),
+    )
+    .with_tooltip(rust_i18n::t!("Home.workbench_sponsor_chip_tooltip").to_string())
+}
+
 /// 工作区主题：面板背景、边框与强调色取应用主题，语义色同样取应用主题。
 pub(crate) fn workspace_theme(cx: &App) -> WorkspaceTheme {
     let theme = cx.theme();
@@ -90,10 +126,7 @@ pub(crate) fn build_ai_workbench_shell(
 ) -> Entity<WorkbenchShell> {
     let theme = workspace_theme(cx);
     let workspace_root = workspace_root(cx);
-    // 工作区文件进 `@` 菜单：连接提及（调用方传入）之后追加，有界收集不拖慢输入框。
-    let mut mentions = mentions;
-    mentions
-        .extend(ai_chat_view::workspace_files::collect_workspace_files_default(&workspace_root));
+    // `@` 只负责连接资源；文件通过附件选择器引入，避免文件淹没连接列表。
     let editor = cx.new(|_| WorkspaceEditor::new(theme));
     let explorer = cx.new(|cx| {
         WorkspaceExplorer::new(
@@ -113,6 +146,8 @@ pub(crate) fn build_ai_workbench_shell(
         )
         .with_tab_closeable(true)
         .with_workspace_root(workspace_root.clone())
+        .with_empty_state_promo(infistar_promo())
+        .with_empty_model_guide(infistar_model_guide())
     });
     let recents = recent_workspace_roots(cx);
     explorer.update(cx, |explorer, cx| explorer.set_recent_roots(recents, cx));
@@ -212,6 +247,7 @@ pub(crate) fn build_ai_workbench_shell(
                         shell.reveal_panel(WorkbenchPanelKind::Review, cx);
                     });
                 }
+                WorkspaceExplorerEvent::FileRowClicked(_) => {}
                 // 某一轮留下了整轮 diff：把「哪些轮有审阅入口」的全量列表转给聊天
                 // 面板，它据此决定轮次页脚要不要摆「查看改动」。
                 WorkspaceExplorerEvent::ReviewsChanged {
@@ -377,6 +413,22 @@ pub(crate) fn build_ai_workbench_shell(
     });
     shell.update(cx, |shell, cx| {
         shell.add_subscription(root_subscription, cx)
+    });
+    // 应用主题/窗口透明度变化时，工作台的审阅编辑器与文件浏览器都持有
+    // `WorkspaceTheme` 快照；不刷新会一直停在打开工作台那一刻的底色。
+    let editor_for_theme = editor.downgrade();
+    let explorer_for_theme = explorer.downgrade();
+    let theme_subscription = cx.observe_global::<gpui_component::Theme>(move |cx| {
+        let theme = workspace_theme(cx);
+        if let Some(editor) = editor_for_theme.upgrade() {
+            editor.update(cx, |editor, cx| editor.set_theme(theme, cx));
+        }
+        if let Some(explorer) = explorer_for_theme.upgrade() {
+            explorer.update(cx, |explorer, cx| explorer.set_theme(theme, cx));
+        }
+    });
+    shell.update(cx, |shell, cx| {
+        shell.add_subscription(theme_subscription, cx)
     });
 
     // 顶部工作区标签点击 → 打开目录选择器（复用 Explorer 的最近列表与广播）。
@@ -556,5 +608,22 @@ mod tests {
         assert!(!is_workspace_dir(Path::new(
             "/definitely-not-a-real-directory-9f3a"
         )));
+    }
+
+    /// 工作台的审阅编辑器与文件浏览器都持有 `WorkspaceTheme` 快照；
+    /// 主题/窗口透明度变化必须重新推给它们，否则打开工作台后改透明度，
+    /// 这两块会一直停在旧底色。
+    #[test]
+    fn workbench_theme_changes_refresh_editor_and_explorer() {
+        let source = include_str!("ai_workbench.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+
+        assert!(production.contains("observe_global::<gpui_component::Theme>"));
+        assert!(production.contains("editor.set_theme(theme, cx)"));
+        assert!(production.contains("explorer.set_theme(theme, cx)"));
+        assert!(production.contains("add_subscription(theme_subscription"));
     }
 }

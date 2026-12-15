@@ -4,10 +4,15 @@ use crate::home_tab::{
 use crate::persistent_connection_sidebar::{
     PersistentConnectionSidebar, PersistentConnectionSidebarEvent,
 };
+use crate::resource_mount::{
+    MountPreferences, MountVisibility, ResourceDeclaration, ResourceKind,
+    plan_mount_with_navigation_width, resource_uses_connection_tree_state,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement, KeyBinding,
-    Keystroke, ParentElement, Render, Styled, Task, Window, actions, div,
+    Keystroke, ParentElement, Render, StatefulInteractiveElement as _, Styled, Task, Window,
+    actions, div, px,
 };
 use gpui_component::{
     WindowExt,
@@ -19,7 +24,7 @@ use gpui_component::{
     render_dialog_layer, render_notification_layer, render_sheet_layer,
 };
 use one_core::keybindings::{action_id, rebind_keybindings, shortcuts_for};
-use one_core::settings::CloseButtonBehavior;
+use one_core::settings::{AppLayout, CloseButtonBehavior};
 use raw_window_handle::HasWindowHandle;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use raw_window_handle::RawWindowHandle;
@@ -51,6 +56,9 @@ actions!(
         OpenTabSwitcher,
         SwitchNextTab,
         SwitchPreviousTab,
+        MoveTabLeft,
+        MoveTabRight,
+        RenameTab,
         CloseActiveTab,
         ToggleConnectionSidebar,
         CloseActiveWindow,
@@ -61,6 +69,7 @@ actions!(
 #[derive(Clone)]
 pub struct GlobalHomePage {
     pub home_page: Entity<HomePage>,
+    pub home_tab_id: String,
 }
 
 impl gpui::Global for GlobalHomePage {}
@@ -69,6 +78,34 @@ impl gpui::Global for GlobalHomePage {}
 /// 没有 nsh 宿主（32 位 Windows）时整个入口不注册，`app_kit` 自然不展示它。
 #[cfg(feature = "nsh-host")]
 struct NavopExtensionsHost;
+
+/// 扩展连接种类的 id 前缀与分隔符：`ext:{extension_id}::{contribution_id}`。
+///
+/// 向导只把 kind id 当不透明字符串（选中 key、表单复用键），扩展侧需要在
+/// 构造表单时拆回 (extension_id, contribution_id)。
+#[cfg(feature = "nsh-host")]
+const EXTENSION_KIND_PREFIX: &str = "ext:";
+#[cfg(feature = "nsh-host")]
+const EXTENSION_KIND_SEPARATOR: &str = "::";
+
+#[cfg(feature = "nsh-host")]
+fn extension_kind_id(extension_id: &str, contribution_id: &str) -> gpui::SharedString {
+    format!("{EXTENSION_KIND_PREFIX}{extension_id}{EXTENSION_KIND_SEPARATOR}{contribution_id}")
+        .into()
+}
+
+#[cfg(feature = "nsh-host")]
+fn split_extension_kind_id(kind_id: &str) -> Option<(&str, &str)> {
+    kind_id
+        .strip_prefix(EXTENSION_KIND_PREFIX)?
+        .split_once(EXTENSION_KIND_SEPARATOR)
+}
+
+/// 扩展种类的标签占位：真实名字来自运行时清单，恒走 `label_override`。
+#[cfg(feature = "nsh-host")]
+fn extension_kind_label(_cx: &App) -> gpui::SharedString {
+    gpui::SharedString::default()
+}
 
 #[cfg(feature = "nsh-host")]
 impl app_kit::ExtensionsHost for NavopExtensionsHost {
@@ -87,6 +124,72 @@ impl app_kit::ExtensionsHost for NavopExtensionsHost {
                 home.update(cx, |home, cx| home.add_extensions_tab(window, cx));
             })
             .is_ok()
+    }
+
+    /// 已安装扩展贡献的连接：向导把它们归入「中间件」类目。
+    fn connection_kinds(&self, cx: &App) -> Vec<domain_api::ConnectionKindDescriptor> {
+        let Some(catalog) = crate::connection_visuals::extension_catalog_from_cx(cx) else {
+            return Vec::new();
+        };
+        let mut kinds: Vec<_> = catalog
+            .resource_connections()
+            .map(|contribution| {
+                let mut kind = domain_api::ConnectionKindDescriptor::new(
+                    extension_kind_id(&contribution.extension_id, &contribution.id),
+                    extension_kind_label,
+                    domain_api::ConnectionKindGroup::Extension,
+                    0,
+                )
+                .with_label(contribution.label.clone());
+                if let Some(description) = contribution.description.clone() {
+                    kind = kind.with_description(description);
+                }
+                if let Some(icon) = contribution.icon_path.clone() {
+                    kind = kind.with_icon(domain_api::ConnectionKindIcon::File(icon));
+                }
+                kind
+            })
+            .collect();
+        // 目录底层是 HashMap，按显示名排序保证卡片顺序稳定。
+        kinds.sort_by_key(|kind| kind.display_label(cx).to_lowercase());
+        kinds
+    }
+
+    fn build_connection_form(
+        &self,
+        request: domain_api::ConnectionFormRequest,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        // 编辑 / 复制走主页的连接动作（`HomePage::show_extension_form`），向导只新建。
+        if request.editing_connection.is_some() || request.initial_connection.is_some() {
+            return None;
+        }
+        let (extension_id, contribution_id) = split_extension_kind_id(request.kind_id.as_ref())?;
+        let contribution = crate::connection_visuals::extension_catalog_from_cx(cx)?
+            .resource_connection(extension_id, contribution_id)?
+            .clone();
+        let (workspaces, teams) = match cx.try_global::<GlobalHomePage>() {
+            Some(global) => {
+                let workspaces = global.home_page.read(cx).workspaces.clone();
+                (
+                    workspaces,
+                    one_core::cloud_sync::get_cached_team_options(cx),
+                )
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let config = universal_plugins::ExtensionConnectionFormConfig {
+            contribution,
+            editing_connection: None,
+            initial_workspace_id: request.initial_workspace_id,
+            workspaces,
+            teams,
+        };
+        Some(
+            cx.new(|cx| universal_plugins::ExtensionConnectionForm::new(config, window, cx))
+                .into(),
+        )
     }
 }
 
@@ -135,6 +238,12 @@ fn tab_quick_open_resolves_only_supported_ssh_commands() {
         let (title, _) = resolver(query).expect("SSH command should produce an actionable result");
         assert!(title.contains("host"));
     }
+    let (custom_port_title, _) = resolver("ssh -p 2222 user@host")
+        .expect("SSH command with a custom port should produce an actionable result");
+    assert!(
+        custom_port_title.contains("host:2222"),
+        "temporary SSH title should show the custom port, got {custom_port_title:?}"
+    );
     for query in ["", "Settings", "ssh -p 0 host", "ssh -i key host"] {
         assert!(resolver(query).is_none(), "{query}");
     }
@@ -157,6 +266,13 @@ fn settings_button_handler() -> Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>
     })
 }
 
+/// 右上角 GitHub 图标入口：用系统浏览器打开开源仓库。
+fn github_button_handler() -> Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> {
+    Arc::new(|_window: &mut Window, cx: &mut App| {
+        cx.open_url(crate::setting_tab::GITHUB_URL);
+    })
+}
+
 /// Await bounded application-owned resource teardown before invoking GPUI's
 /// platform quit routine. Native RDP hosts drain before their shared SSH
 /// transports so COM/child-window cleanup retains a live application owner.
@@ -164,10 +280,21 @@ fn settings_button_handler() -> Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>
 /// This is intentionally the only production helper that calls `cx.quit()`.
 /// Repeated callers join the same idempotent Native RDP drain and
 /// `SshSessionService::shutdown` lifecycle.
+/// 退出时给 ACP agent 子进程的收尾窗口：关闭信号发出后，agent 还要一点时间
+/// 结束会话并回收自己；`cx.quit()` 不能抢在它前面，否则会留下残留进程。
+const ACP_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 pub(crate) fn shutdown_application_resources_and_quit(cx: &mut App, reason: &'static str) {
+    // 先关掉所有仍活跃的 ACP 连接：agent 子进程（codex-acp 等）不随
+    // Navop 主进程退出，必须显式通知它们收尾，否则会在系统里残留。
+    let notified_acp = ai_chat_view::shutdown_all_connections();
     let domain_shutdowns = app_kit::shutdown_domains(cx);
 
     cx.spawn(async move |cx| {
+        // 没有活跃连接时不必白等这个窗口。
+        if notified_acp {
+            cx.background_executor().timer(ACP_SHUTDOWN_GRACE).await;
+        }
         for shutdown in domain_shutdowns {
             shutdown.await;
         }
@@ -259,9 +386,6 @@ fn initial_content_layout() -> InitialContentLayout {
     }
 }
 
-#[cfg(target_os = "macos")]
-use gpui::px;
-
 use gpui_component::ActiveTheme;
 use gpui_component::dock::ToggleZoom;
 use one_core::llm::manager::GlobalProviderState;
@@ -271,7 +395,8 @@ use one_core::tab_container::{
     GlobalTabContainer, TabContainer, TabContainerEvent, TabContentRegistry, TabItem,
 };
 use one_core::tab_navigation::{
-    ActiveTabSlot, TabCycleDirection, tab_number_target, tab_slot_after_cycle,
+    ActiveTabSlot, TabCycleDirection, TabMoveDirection, tab_index_after_move, tab_number_target,
+    tab_slot_after_cycle,
 };
 use one_core::themes;
 #[cfg(unix)]
@@ -349,6 +474,46 @@ fn switch_tab(direction: TabCycleDirection, cx: &mut App) {
                     ActiveTabSlot::Regular(index) => tc.set_active_index(index, window, cx),
                 }
             });
+        });
+    });
+}
+
+fn rename_active_tab(cx: &mut App) {
+    let Some(active_window) = cx.active_window() else {
+        return;
+    };
+    let Some(container) = cx.try_global::<GlobalTabContainer>() else {
+        return;
+    };
+    let container = container.tab_container.clone();
+
+    cx.defer(move |cx| {
+        _ = active_window.update(cx, |_, window, cx| {
+            container.update(cx, |tc, cx| {
+                tc.start_rename_active_tab(window, cx);
+            });
+        });
+    });
+}
+
+fn move_active_tab(direction: TabMoveDirection, cx: &mut App) {
+    let Some(container) = cx.try_global::<GlobalTabContainer>() else {
+        return;
+    };
+    let container = container.tab_container.clone();
+
+    cx.defer(move |cx| {
+        container.update(cx, |tc, cx| {
+            let from_index = tc.active_index();
+            let Some(to_index) = tab_index_after_move(
+                from_index,
+                tc.tabs().len(),
+                tc.is_pinned_tab_active(),
+                direction,
+            ) else {
+                return;
+            };
+            tc.move_tab(from_index, to_index, cx);
         });
     });
 }
@@ -752,6 +917,14 @@ fn default_shortcut(macos: &'static str, other: &'static str) -> &'static str {
     }
 }
 
+fn close_active_tab_default_shortcuts() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["cmd-shift-w"]
+    } else {
+        &["ctrl-f4", "alt-shift-w"]
+    }
+}
+
 fn close_active_window_default_shortcut() -> &'static str {
     default_shortcut("cmd-w", "ctrl-shift-w")
 }
@@ -943,10 +1116,14 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     // 独立产品（`navop-shell` / `navop-data`）用 `app_kit` 托管的通用 MCP 宿主
     // (`mcp_host`)；全量产品才启动自己的 `public_mcp_runtime`，否则两套 MCP
     // 会同时监听，发现文件与工具集互相覆盖。
+    // 内置 Agent 的工具面三产品都要注册；`public_mcp_runtime::init` 内部已经注册，
+    // 独立产品没有这一步，必须显式调用，否则内置 Agent 的工具表是空的。
     if app_kit::identity()
         .is_none_or(|identity| identity.app_id == domain_api::AppIdentity::FULL.app_id)
     {
         crate::public_mcp_runtime::init(cx);
+    } else {
+        crate::public_mcp_runtime::init_agent_tools(cx);
     }
     crate::home_tab::init(cx);
     cx.bind_keys(init_keybindings(cx));
@@ -1123,7 +1300,7 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
         shortcuts_for(
             cx,
             action_id::APP_OPEN_TAB_SWITCHER,
-            &[default_shortcut("cmd-j", "ctrl-j")],
+            &[default_shortcut("cmd-j", "ctrl-shift-j")],
         )
         .into_iter()
         .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, OpenTabSwitcher, None, cx)),
@@ -1143,10 +1320,27 @@ fn init_keybindings(cx: &App) -> Vec<KeyBinding> {
             }),
     );
     keybindings.extend(
+        shortcuts_for(cx, action_id::APP_MOVE_TAB_LEFT, &["ctrl-shift-pageup"])
+            .into_iter()
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, MoveTabLeft, None, cx)),
+    );
+    keybindings.extend(
+        shortcuts_for(cx, action_id::APP_MOVE_TAB_RIGHT, &["ctrl-shift-pagedown"])
+            .into_iter()
+            .map(|key| {
+                one_core::keybindings::load_dynamic_keybinding(&key, MoveTabRight, None, cx)
+            }),
+    );
+    keybindings.extend(
+        shortcuts_for(cx, action_id::APP_RENAME_TAB, &["alt-shift-r"])
+            .into_iter()
+            .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, RenameTab, None, cx)),
+    );
+    keybindings.extend(
         shortcuts_for(
             cx,
             action_id::APP_CLOSE_ACTIVE_TAB,
-            &[default_shortcut("cmd-shift-w", "alt-shift-w")],
+            close_active_tab_default_shortcuts(),
         )
         .into_iter()
         .map(|key| one_core::keybindings::load_dynamic_keybinding(&key, CloseActiveTab, None, cx)),
@@ -1215,7 +1409,7 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
     keybindings.extend(rebind_keybindings(
         cx,
         action_id::APP_OPEN_TAB_SWITCHER,
-        &[default_shortcut("cmd-j", "ctrl-j")],
+        &[default_shortcut("cmd-j", "ctrl-shift-j")],
         None,
         OpenTabSwitcher,
     ));
@@ -1235,8 +1429,29 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
     ));
     keybindings.extend(rebind_keybindings(
         cx,
+        action_id::APP_MOVE_TAB_LEFT,
+        &["ctrl-shift-pageup"],
+        None,
+        MoveTabLeft,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::APP_MOVE_TAB_RIGHT,
+        &["ctrl-shift-pagedown"],
+        None,
+        MoveTabRight,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
+        action_id::APP_RENAME_TAB,
+        &["alt-shift-r"],
+        None,
+        RenameTab,
+    ));
+    keybindings.extend(rebind_keybindings(
+        cx,
         action_id::APP_CLOSE_ACTIVE_TAB,
-        &[default_shortcut("cmd-shift-w", "alt-shift-w")],
+        close_active_tab_default_shortcuts(),
         None,
         CloseActiveTab,
     ));
@@ -1247,6 +1462,7 @@ fn refreshable_keybindings(cx: &App) -> Vec<KeyBinding> {
         None,
         QuitApp,
     ));
+    keybindings.extend(crate::toolbox_tab::shortcuts::keybindings(cx, true));
     keybindings
 }
 
@@ -1266,6 +1482,9 @@ fn init_action_handlers(cx: &mut App) {
     cx.on_action(|_: &OpenTabSwitcher, cx| open_tab_switcher(cx));
     cx.on_action(|_: &SwitchNextTab, cx| switch_tab(TabCycleDirection::Next, cx));
     cx.on_action(|_: &SwitchPreviousTab, cx| switch_tab(TabCycleDirection::Previous, cx));
+    cx.on_action(|_: &MoveTabLeft, cx| move_active_tab(TabMoveDirection::Left, cx));
+    cx.on_action(|_: &MoveTabRight, cx| move_active_tab(TabMoveDirection::Right, cx));
+    cx.on_action(|_: &RenameTab, cx| rename_active_tab(cx));
     cx.on_action(|_: &CloseActiveTab, cx| close_active_tab(cx));
     cx.on_action(|_: &CloseActiveWindow, cx| close_active_window(cx));
     cx.on_action(|_: &QuitApp, cx| quit_app(cx));
@@ -1336,6 +1555,25 @@ fn init_action_handlers(cx: &mut App) {
             });
         });
     });
+    cx.on_action(crate::toolbox_tab::open_from_shortcut);
+    extension_runtime::set_extension_catalog_refresh_listener(crate::home_tab::refresh_keybindings);
+    cx.on_action(|_: &ai_chat_view::OpenLlmProviderSettings, cx| {
+        let Some(active_window) = cx.active_window() else {
+            return;
+        };
+        let Some(home) = cx.try_global::<GlobalHomePage>() else {
+            return;
+        };
+        let home_page = home.home_page.clone();
+        cx.defer(move |cx| {
+            _ = active_window.update(cx, |_, window, cx| {
+                if home_page.read(cx).startup_master_key_lock_active(cx) {
+                    return;
+                }
+                home_page.update(cx, |hp, cx| hp.add_llm_providers_settings_tab(window, cx));
+            });
+        });
+    });
 }
 
 fn close_active_window(cx: &mut App) {
@@ -1398,6 +1636,15 @@ pub struct NavopApp {
     close_choice_prompt_open: bool,
     main_window_size_save_task: Option<Task<()>>,
     _appearance_subscription: gpui::Subscription,
+    _settings_subscription: gpui::Subscription,
+    resource_overlay_dismissed: bool,
+    #[cfg(feature = "shell")]
+    resource_resize_drag: Option<crate::resource_mount::ResourceResizeDrag>,
+    /// 拖动中的资源栏宽度（键为 `stable_width_key`）。外壳每帧都从设置求解布局宽度，
+    /// 而设置落盘有防抖，所以拖动期间必须用这份会话内覆盖值，面板才会跟手。
+    resource_width_drag: Option<(String, f32)>,
+    #[cfg(feature = "shell")]
+    resource_width_persist_task: Option<Task<()>>,
 }
 
 /// 关闭弹窗里「记住我的选择」勾选框的状态。
@@ -1421,6 +1668,146 @@ impl Render for CloseChoiceRememberState {
 }
 
 impl NavopApp {
+    /// 仅读取活动标签元数据，避免外壳借用 HomePage 时再次读同一实体。
+    fn active_resource_metadata(
+        &self,
+        cx: &App,
+    ) -> (Option<&'static str>, Option<ResourceKind>, bool) {
+        let Some(content) = self.tab_container.read(cx).active_content_snapshot() else {
+            return (None, None, false);
+        };
+        let key = content.content_key(cx);
+        if matches!(
+            key,
+            "Home" | "Notes" | "AiWorkbench" | "Settings" | "Terminal"
+        ) {
+            return (Some(key), None, false);
+        }
+        let kind = match key {
+            "Database" => ResourceKind::DbObjects,
+            "Redis" => ResourceKind::RedisKeys,
+            "MongoDB" => ResourceKind::MongoCollections,
+            _ => ResourceKind::None,
+        };
+        (Some(key), Some(kind), key == "Database")
+    }
+
+    fn active_resource(&self, cx: &App) -> (ResourceKind, bool, bool) {
+        let Some(content) = self.tab_container.read(cx).active_content_snapshot() else {
+            return (ResourceKind::None, false, false);
+        };
+        match content.content_key(cx) {
+            "Home" => {
+                let managing = content
+                    .view()
+                    .downcast::<HomePage>()
+                    .ok()
+                    .is_some_and(|home| home.read(cx).navigation_connection_manager_open);
+                if managing {
+                    // 中央全集管理展开时收起左侧连接树，避免相同功能重复。
+                    (ResourceKind::None, false, false)
+                } else {
+                    (ResourceKind::Connections, false, false)
+                }
+            }
+            "Notes" => (ResourceKind::Notes, false, false),
+            "AiWorkbench" => (ResourceKind::AiSessions, false, false),
+            "Settings" => (ResourceKind::SettingsCategories, false, false),
+            "Database" => (ResourceKind::DbObjects, false, false),
+            "Redis" => (ResourceKind::RedisKeys, false, false),
+            "MongoDB" => (ResourceKind::MongoCollections, false, false),
+            #[cfg(feature = "shell")]
+            "Terminal" => {
+                let ssh = content
+                    .view()
+                    .downcast::<terminal_view::TerminalWorkspace>()
+                    .ok()
+                    .is_some_and(|terminal| {
+                        terminal.read(cx).connection_kind(cx)
+                            == terminal_view::TerminalConnectionKind::Ssh
+                    });
+                (ResourceKind::Connections, ssh, !ssh)
+            }
+            _ => (ResourceKind::None, false, false),
+        }
+    }
+
+    fn render_global_navigation(
+        &self,
+        active_key: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let home = cx.try_global::<GlobalHomePage>()?.home_page.clone();
+        Some(home.update(cx, |home, cx| {
+            home.render_sidebar_for_active(active_key, window, cx)
+                .into_any_element()
+        }))
+    }
+
+    fn render_application_resource(
+        &mut self,
+        kind: ResourceKind,
+        width: gpui::Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let _ = window;
+        match kind {
+            ResourceKind::Connections => Some(
+                self.connection_sidebar
+                    .update(cx, |tree, cx| tree.render_application_resource(width, cx)),
+            ),
+            ResourceKind::Notes => {
+                let notes = self
+                    .tab_container
+                    .read(cx)
+                    .active_content_snapshot()?
+                    .view()
+                    .downcast::<notes::NotesView>()
+                    .ok()?;
+                Some(notes.update(cx, |notes, cx| notes.render_external_sidebar(width, cx)))
+            }
+            ResourceKind::AiSessions => {
+                let ai = self
+                    .tab_container
+                    .read(cx)
+                    .active_content_snapshot()?
+                    .view()
+                    .downcast::<ai_chat_view::WorkbenchShell>()
+                    .ok()?;
+                ai.update(cx, |ai, cx| ai.render_external_session_nav(width, cx))
+            }
+            ResourceKind::SettingsCategories => {
+                let settings = self
+                    .tab_container
+                    .read(cx)
+                    .active_content_snapshot()?
+                    .view()
+                    .downcast::<crate::setting_tab::SettingsPanel>()
+                    .ok()?;
+                Some(settings.update(cx, |settings, cx| {
+                    settings.render_external_categories(width, cx)
+                }))
+            }
+            ResourceKind::DbObjects | ResourceKind::RedisKeys | ResourceKind::MongoCollections => {
+                let view = self.tab_container.read(cx).application_resource_view(cx)?;
+                // 面板右缘不再自己描边：分隔线由外壳的拖动条画在内容起点，
+                // 否则灰底上会多出一道和连接面板不一致的接缝。
+                Some(
+                    div()
+                        .w(width)
+                        .h_full()
+                        .min_w_0()
+                        .bg(cx.theme().sidebar)
+                        .child(view)
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let app_entity = cx.entity();
         cx.set_global(GlobalNavopApp {
@@ -1455,7 +1842,8 @@ impl NavopApp {
                 .with_tab_bar_when_empty(true)
                 .with_add_tab_button(add_tab_button_handler())
                 .with_tab_quick_open(tab_quick_open_resolver())
-                .with_settings_button(settings_button_handler());
+                .with_settings_button(settings_button_handler())
+                .with_github_button(github_button_handler());
 
             container = container.with_navigation_sidebar_toggle(connection_sidebar_expanded);
 
@@ -1500,11 +1888,16 @@ impl NavopApp {
         cx.set_global(GlobalTabContainer {
             tab_container: tab_container.clone(),
         });
+
         let tab_container_clone = tab_container.clone();
         let home_page = cx.new(|cx| HomePage::new(tab_container_clone, window, cx));
         cx.set_global(GlobalHomePage {
             home_page: home_page.clone(),
+            home_tab_id: layout.home_tab_id.to_owned(),
         });
+        // issue #112 第 1 点：重启后恢复上次的标签页。
+        // 启动锁开启时先不恢复，等主密钥解锁并重新加载连接后再安装。
+        home_page.update(cx, |home, cx| home.install_tab_restore(window, cx));
         let home_for_startup_prompt = home_page.clone();
         window.defer(cx, move |window, cx| {
             home_for_startup_prompt.update(cx, |home, cx| {
@@ -1546,14 +1939,48 @@ impl NavopApp {
                     let expanded = *expanded;
                     cx.defer(move |cx| {
                         app.update(cx, |app, cx| {
-                            app.set_connection_sidebar_expanded(expanded, cx);
+                            // 开关作用于当前标签的资源栏，不再一律算到连接树上。
+                            app.set_active_resource_sidebar_expanded(expanded, cx);
                         });
                     });
+                }
+                TabContainerEvent::WorkbenchNavToggled { expanded } => {
+                    let expanded = *expanded;
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| {
+                            let content = app
+                                .tab_container
+                                .read(cx)
+                                .active_content_snapshot()
+                                .map(|content| content.view());
+                            if let Some(content) = content {
+                                if let Ok(ai) = content.downcast::<ai_chat_view::WorkbenchShell>() {
+                                    ai.update(cx, |ai, cx| {
+                                        ai.set_session_nav_collapsed(!expanded, cx)
+                                    });
+                                }
+                            }
+                        });
+                    });
+                }
+                TabContainerEvent::HomeMenuToggled { expanded } => {
+                    let expanded = *expanded;
+                    let home_page = cx
+                        .try_global::<GlobalHomePage>()
+                        .map(|home| home.home_page.clone());
+                    if let Some(home_page) = home_page {
+                        cx.defer(move |cx| {
+                            home_page.update(cx, |home, cx| {
+                                home.set_sidebar_expanded(expanded, cx);
+                            });
+                        });
+                    }
                 }
                 TabContainerEvent::TabActivated { .. } => {
                     cx.defer(move |cx| {
                         app.update(cx, |app, cx| {
                             app.sync_connection_sidebar_theme(cx);
+                            app.resource_overlay_dismissed = false;
                             // 切页影响主页判定（常驻侧栏显隐），需要重渲染。
                             cx.notify();
                         });
@@ -1569,16 +1996,35 @@ impl NavopApp {
                         });
                     });
                 }
+                TabContainerEvent::TabAttention {
+                    tab_id,
+                    tab_title,
+                    tab_is_active,
+                    window_is_active,
+                    attention,
+                } => {
+                    let options =
+                        app_kit::integration::desktop_notification::DesktopNotificationOptions::from_settings(
+                            AppSettings::global(cx),
+                        );
+                    app_kit::integration::desktop_notification::notify_tab_attention(
+                        options,
+                        tab_id,
+                        tab_title.as_ref(),
+                        *tab_is_active,
+                        *window_is_active,
+                        attention,
+                    );
+                }
             }
         })
         .detach();
         // 标签集合/激活态变化 → 重建托盘「会话」菜单。菜单展开与否不可观测，只能推送。
-        cx.subscribe(
-            &tab_container,
-            |_this, _, _event: &TabContainerEvent, cx| {
+        cx.subscribe(&tab_container, |_this, _, event: &TabContainerEvent, cx| {
+            if !matches!(event, TabContainerEvent::TabAttention { .. }) {
                 cx.defer(|cx| crate::system_tray::sync_sessions_from(cx));
-            },
-        )
+            }
+        })
         .detach();
         if let Some(active_pinned_index) = layout.active_pinned_index {
             let tabs = tab_container.clone();
@@ -1602,7 +2048,29 @@ impl NavopApp {
                 themes::apply_appearance(&settings, cx);
             }
         });
+        one_ui::set_interface_density(match AppSettings::global(cx).interface_density {
+            one_core::settings::AppearanceDensity::Compact => one_ui::InterfaceDensity::Compact,
+            one_core::settings::AppearanceDensity::Normal => one_ui::InterfaceDensity::Normal,
+            one_core::settings::AppearanceDensity::Comfortable => {
+                one_ui::InterfaceDensity::Comfortable
+            }
+        });
+        tab_container.update(cx, |tabs, cx| tabs.set_layout_mode(cx));
 
+        // 外观/密度/布局改变只重新排列同一批实体，不重建工作区。
+        let settings_subscription = cx.observe_global::<AppSettings>(|this, cx| {
+            this.resource_overlay_dismissed = false;
+            one_ui::set_interface_density(match AppSettings::global(cx).interface_density {
+                one_core::settings::AppearanceDensity::Compact => one_ui::InterfaceDensity::Compact,
+                one_core::settings::AppearanceDensity::Normal => one_ui::InterfaceDensity::Normal,
+                one_core::settings::AppearanceDensity::Comfortable => {
+                    one_ui::InterfaceDensity::Comfortable
+                }
+            });
+            this.tab_container
+                .update(cx, |tabs, cx| tabs.set_layout_mode(cx));
+            cx.notify();
+        });
         Self {
             tab_container,
             connection_sidebar,
@@ -1610,6 +2078,13 @@ impl NavopApp {
             close_choice_prompt_open: false,
             main_window_size_save_task: None,
             _appearance_subscription: appearance_subscription,
+            _settings_subscription: settings_subscription,
+            resource_overlay_dismissed: false,
+            #[cfg(feature = "shell")]
+            resource_resize_drag: None,
+            resource_width_drag: None,
+            #[cfg(feature = "shell")]
+            resource_width_persist_task: None,
         }
     }
 
@@ -1623,18 +2098,192 @@ impl NavopApp {
         self.persist_connection_sidebar_expanded(expanded, cx);
     }
 
+    /// 数据库类标签的左侧对象树也由外壳托管；它的宿主与连接树的折叠状态无关，
+    /// 折叠只让外壳不画，业务页不能因此再切回内部树。
+    fn hosts_database_tree(&self, cx: &App) -> bool {
+        matches!(
+            self.active_resource(cx).0,
+            ResourceKind::DbObjects | ResourceKind::RedisKeys | ResourceKind::MongoCollections
+        )
+    }
+
+    fn external_primary_sidebar(&self, cx: &App) -> bool {
+        AppSettings::global(cx).app_layout == AppLayout::GlobalNavigation
+            || self.hosts_database_tree(cx)
+    }
+
+    /// 某个资源栏现在是展开还是收起。
+    ///
+    /// 连接树自己维护折叠位（`connection_sidebar_expanded`），其它资源栏读设置里
+    /// 各自的条目；没有记录时按展开算，和「新开的资源栏默认可见」一致。
+    fn resource_sidebar_expanded(&self, resource: ResourceKind, cx: &App) -> bool {
+        if resource_uses_connection_tree_state(resource) {
+            return self.connection_sidebar.read(cx).is_expanded();
+        }
+        AppSettings::global(cx)
+            .resource_sidebar_expanded
+            .get(crate::resource_mount::stable_resource_key(resource))
+            .copied()
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn toggle_application_resource(&mut self, cx: &mut Context<Self>) {
+        let expanded = {
+            let (resource, _, _) = self.active_resource(cx);
+            !self.resource_sidebar_expanded(resource, cx)
+        };
+        self.set_active_resource_sidebar_expanded(expanded, cx);
+    }
+
+    /// 把「当前标签的资源栏」设成展开/收起。
+    ///
+    /// 标签栏上的资源栏开关（`NavigationSidebarToggled`）也走这里：在数据库页收起的
+    /// 是对象树，在笔记页收起的是目录，不能一律算到连接树上，否则点了没反应。
+    pub(crate) fn set_active_resource_sidebar_expanded(
+        &mut self,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (resource, _, _) = self.active_resource(cx);
+        if expanded {
+            self.resource_overlay_dismissed = false;
+        }
+        if resource_uses_connection_tree_state(resource) {
+            let external = self.external_primary_sidebar(cx);
+            self.tab_container.update(cx, |tabs, cx| {
+                tabs.prepare_external_primary_sidebar(external, cx)
+            });
+            self.set_connection_sidebar_expanded(expanded, cx);
+            return;
+        }
+        self.persist_resource_sidebar_expanded(resource, expanded, cx);
+    }
+
+    /// 只翻转当前资源栏的展开位：其它资源栏各自的偏好保持原样。
+    fn persist_resource_sidebar_expanded(
+        &mut self,
+        resource: ResourceKind,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = crate::resource_mount::stable_resource_key(resource);
+        if let Err(error) = AppSettings::try_update_and_save(cx, |settings| {
+            settings
+                .resource_sidebar_expanded
+                .insert(key.to_owned(), expanded);
+        }) {
+            tracing::warn!(resource = key, %error, "资源栏展开状态保存失败，仅保留本次会话中的调整");
+        }
+        cx.notify();
+    }
+
     fn persist_connection_sidebar_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        AppSettings::update_and_save(cx, |settings| {
-            settings.connection_sidebar_expanded = expanded;
+        let external = self.external_primary_sidebar(cx);
+        self.tab_container.update(cx, |tabs, cx| {
+            tabs.prepare_external_primary_sidebar(external, cx);
+            tabs.set_external_primary_sidebar(external, cx);
         });
+        if AppSettings::try_update_and_save(cx, |settings| {
+            settings.connection_sidebar_expanded = expanded;
+        })
+        .is_err()
+        {
+            self.connection_sidebar
+                .update(cx, |sidebar, cx| sidebar.set_tree_expanded(!expanded, cx));
+            return;
+        }
         self.tab_container.update(cx, |tabs, cx| {
             tabs.set_navigation_sidebar_expanded(expanded, cx)
         });
         cx.notify();
     }
 
+    /// 拖动资源栏：`position` 为光标位置，`initial` 是按下时的面板宽度。
+    /// 拖动中只更新会话内覆盖值（外壳每帧据此求解宽度），松手才写设置并防抖落盘，
+    /// 否则宽度要等 180ms 的保存防抖生效，面板就像「不会跟着动」。
+    #[cfg(feature = "shell")]
+    fn resize_application_resource(
+        &mut self,
+        kind: ResourceKind,
+        position: Option<gpui::Point<gpui::Pixels>>,
+        initial: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(width) = crate::resource_mount::update_resource_resize_drag(
+            &mut self.resource_resize_drag,
+            position,
+            initial,
+        ) else {
+            self.finish_application_resource_resize(kind, cx);
+            return;
+        };
+        let width = crate::resource_mount::sanitize_resource_width(kind, f32::from(width));
+        if kind == ResourceKind::Connections {
+            self.connection_sidebar.update(cx, |tree, _| {
+                tree.set_application_resource_width(gpui::px(width))
+            });
+        }
+        let key = crate::resource_mount::stable_width_key(AppSettings::global(cx).app_layout, kind);
+        self.resource_width_drag = Some((key, width));
+        cx.notify();
+    }
+
+    /// 独立产品（不带 shell）没有资源拖动手柄；保留同名空实现让共享渲染代码编译。
+    #[cfg(not(feature = "shell"))]
+    fn resize_application_resource(
+        &mut self,
+        _kind: ResourceKind,
+        _position: Option<gpui::Point<gpui::Pixels>>,
+        _initial: gpui::Pixels,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    /// 松手后把拖动中的宽度写进设置（内存立即生效、磁盘保存防抖），再撤掉覆盖值。
+    #[cfg(feature = "shell")]
+    fn finish_application_resource_resize(&mut self, kind: ResourceKind, cx: &mut Context<Self>) {
+        let Some((key, width)) = self.resource_width_drag.take() else {
+            return;
+        };
+        AppSettings::update(cx, |settings| {
+            settings.resource_widths.insert(key, width);
+        });
+        self.persist_application_resource_width(kind, width, cx);
+        cx.notify();
+    }
+
+    /// 连续拖动只更新内存，停止后再原子保存；保存失败不改变持久化文件。
+    #[cfg(feature = "shell")]
+    fn persist_application_resource_width(
+        &mut self,
+        kind: ResourceKind,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        // 键按拖动发生时的布局生成：应用菜单布局同样要记住宽度，不能只存图标布局。
+        let key = crate::resource_mount::stable_width_key(AppSettings::global(cx).app_layout, kind);
+        let task = cx.spawn(async move |_, cx| {
+            smol::Timer::after(std::time::Duration::from_millis(180)).await;
+            cx.update(|cx| {
+                if let Err(error) = AppSettings::try_update_and_save(cx, |settings| {
+                    settings.resource_widths.insert(key.clone(), width);
+                }) {
+                    tracing::warn!(resource = %key, %error, "资源栏宽度保存失败，仅保留本次会话中的调整");
+                }
+            });
+        });
+        self.resource_width_persist_task = Some(task);
+    }
+
     #[cfg(feature = "shell")]
     fn sync_connection_sidebar_theme(&mut self, cx: &mut Context<Self>) {
+        // 应用菜单布局下连接面板属于外壳，颜色已经由外壳 token 统一；再套终端主题的
+        // 侧栏色会让面板变成另一个底色，和图标栏、标签栏对不上。
+        if AppSettings::global(cx).app_layout == AppLayout::HomeNavigation {
+            self.connection_sidebar
+                .update(cx, |sidebar, cx| sidebar.set_terminal_palette(None, cx));
+            return;
+        }
         let terminal_active = {
             let tabs = self.tab_container.read(cx);
             if tabs.is_pinned_tab_active() {
@@ -1862,6 +2511,12 @@ impl NavopApp {
         if !self.quit_state.confirm_prompt() {
             return;
         }
+        // 在关闭所有标签页之前先同步落盘一次标签状态和终端快照，
+        // 并暂停防抖写入，防止 close_all_tabs 逐个关闭标签时把 tab_state.json 覆盖为空。
+        app_kit::tabs::set_save_paused(true);
+        if let Err(error) = app_kit::tabs::save(&self.tab_container, cx) {
+            tracing::warn!(%error, "failed to save tab state and snapshots before quit");
+        }
         let close_task = self
             .tab_container
             .update(cx, |tabs, cx| tabs.close_all_tabs(window, cx));
@@ -1871,12 +2526,19 @@ impl NavopApp {
                 app.quit_state.finish_close(can_quit);
                 if can_quit {
                     shutdown_application_resources_and_quit(cx, "confirmed application quit");
+                } else {
+                    // 用户在某个标签的关闭确认中取消了退出，恢复防抖落盘。
+                    app_kit::tabs::set_save_paused(false);
                 }
             });
         })
         .detach();
     }
 }
+
+#[cfg(test)]
+#[path = "visual_layout_tests.rs"]
+mod visual_layout_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1984,6 +2646,24 @@ mod tests {
     }
 
     #[test]
+    fn tab_session_snapshot_is_installed_for_the_main_tab_container() {
+        // issue #112 第 1 点：主标签容器必须接入 `app_kit::tabs`，
+        // 否则 dump 出来的 tab_state.json 永远不会被读回。
+        let source = include_str!("navop_app.rs");
+        let constructor = source
+            .split("pub fn new(window:")
+            .nth(1)
+            .and_then(|source| {
+                source
+                    .split("fn persist_connection_sidebar_expanded")
+                    .next()
+            })
+            .expect("application constructor");
+        assert!(constructor.contains("home.install_tab_restore(window, cx)"));
+        assert!(!constructor.contains("app_kit::tabs::install(tab_container.clone(), window, cx)"));
+    }
+
+    #[test]
     fn home_content_cannot_inherit_a_background_terminal_sidebar_theme() {
         let source = include_str!("navop_app.rs");
         assert!(source.contains("if tabs.is_pinned_tab_active()"));
@@ -2024,10 +2704,11 @@ mod tests {
             .expect("init_action_handlers source");
 
         assert_eq!(
-            3,
+            4,
             handlers
                 .matches("home_page.read(cx).startup_master_key_lock_active(cx)")
-                .count()
+                .count(),
+            "连接、终端与 AI 供应商设置入口都必须先让启动主密钥锁对话框"
         );
     }
 
@@ -2111,28 +2792,141 @@ mod tests {
         assert!(keybindings.contains("action_id::APP_CLOSE_ACTIVE_TAB"));
         assert!(keybindings.contains("CloseActiveTab"));
         assert!(refreshable_keybindings.contains("action_id::APP_CLOSE_ACTIVE_TAB"));
-        assert!(keybindings.contains(r#"default_shortcut("cmd-shift-w", "alt-shift-w")"#));
-        assert!(
-            refreshable_keybindings.contains(r#"default_shortcut("cmd-shift-w", "alt-shift-w")"#)
-        );
+        assert!(keybindings.contains("close_active_tab_default_shortcuts()"));
+        assert!(refreshable_keybindings.contains("close_active_tab_default_shortcuts()"));
         assert!(close_tab_handler.contains("hp.close_active_tab(window, cx)"));
+    }
+
+    #[test]
+    fn every_resource_sidebar_keeps_its_own_expanded_state() {
+        let source = include_str!("navop_app.rs");
+        let render = source
+            .rsplit("impl Render for NavopApp")
+            .next()
+            .and_then(|render| render.split("#[cfg(test)]").next())
+            .expect("外壳渲染代码");
+
+        assert!(
+            !render.contains("desired_visible: self.connection_sidebar.read(cx).is_expanded()"),
+            "所有资源栏共用连接树的折叠位时，收起笔记目录会把数据库对象树一起收起来"
+        );
+        assert!(render.contains("desired_visible: self.resource_sidebar_expanded(resource, cx)"));
+
+        let helper = source
+            .split(
+                "fn resource_sidebar_expanded(&self, resource: ResourceKind, cx: &App) -> bool {",
+            )
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("资源栏展开状态的读取实现");
+        assert!(helper.contains("resource_uses_connection_tree_state(resource)"));
+        assert!(helper.contains("self.connection_sidebar.read(cx).is_expanded()"));
+        assert!(helper.contains(".resource_sidebar_expanded"));
+        assert!(helper.contains("stable_resource_key(resource)"));
+        assert!(
+            helper.contains(".unwrap_or(true)"),
+            "没记录过的资源栏要默认展开，新资源不能一上来就是收起的"
+        );
+
+        let toggle = source
+            .split("pub(crate) fn toggle_application_resource(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("资源栏开关实现");
+        assert!(toggle.contains("let (resource, _, _) = self.active_resource(cx);"));
+        assert!(toggle.contains("self.resource_sidebar_expanded(resource, cx)"));
+        assert!(
+            toggle.contains("self.set_active_resource_sidebar_expanded(expanded, cx)"),
+            "开关必须按当前资源落盘，不能写死连接树"
+        );
+
+        let setter = source
+            .split("pub(crate) fn set_active_resource_sidebar_expanded(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("按资源设置展开状态的实现");
+        assert!(setter.contains("resource_uses_connection_tree_state(resource)"));
+        assert!(setter.contains("self.set_connection_sidebar_expanded(expanded, cx)"));
+        assert!(setter.contains("self.persist_resource_sidebar_expanded(resource, expanded, cx)"));
+
+        // 标签栏上的资源栏开关也要按当前资源走：数据库页点开关收起的是对象树，
+        // 一律交给连接树的话点了就没有任何反应。
+        let toggled_subscription = source
+            .split("TabContainerEvent::NavigationSidebarToggled { expanded } => {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n                TabContainerEvent::").next())
+            .expect("标签栏开关事件处理");
+        assert!(
+            toggled_subscription.contains("app.set_active_resource_sidebar_expanded(expanded, cx)")
+        );
+        assert!(
+            !toggled_subscription.contains("app.set_connection_sidebar_expanded(expanded, cx)")
+        );
+
+        let persist = source
+            .split("fn persist_resource_sidebar_expanded(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("资源栏展开状态的保存实现");
+        assert!(persist.contains(".resource_sidebar_expanded"));
+        assert!(persist.contains(".insert(key.to_owned(), expanded)"));
+        assert!(
+            !persist.contains("settings.connection_sidebar_expanded"),
+            "非连接资源栏不能借连接树的折叠位落盘，否则它们的值还是同一个"
+        );
+    }
+
+    #[test]
+    fn notes_page_keeps_the_top_sidebar_toggle_when_the_shell_does_not_host_it() {
+        let source = include_str!("navop_app.rs");
+        let render = source
+            .rsplit("impl Render for NavopApp")
+            .next()
+            .and_then(|render| render.split("#[cfg(test)]").next())
+            .expect("外壳渲染代码");
+
+        // 主页布局不托管笔记目录，求解出来的可见性必然是 Hidden；顶部开关要退回
+        // 用页面自己的折叠位，否则笔记标签上这个按钮整块不可见。
+        assert!(
+            render.contains("let inline_notes_nav = (layout == AppLayout::HomeNavigation"),
+            "主页布局的笔记目录留在页面里，顶部开关得单独取折叠位"
+        );
+        assert!(render.contains("resource == ResourceKind::Notes"));
+        assert!(render.contains("plan.visibility == MountVisibility::Hidden"));
+        assert!(render.contains("self.resource_sidebar_expanded(ResourceKind::Notes, cx)"));
+        assert!(
+            render.contains("let inline_navigation = if has_resource {"),
+            "有面板托管时仍以求解出来的可见性为准"
+        );
+        assert!(render.contains("tabs.set_navigation_sidebar_toggle(inline_navigation, cx)"));
+        assert!(
+            render.contains("has_resource || inline_navigation.is_some()"),
+            "开关按钮的可用性要包含页面内部托管的资源栏"
+        );
+        assert!(
+            render.contains("notes.set_sidebar_collapsed(notes_collapsed, cx)"),
+            "笔记页得跟着顶部开关收起/展开目录"
+        );
+        assert!(
+            !render.contains("notes.set_sidebar_collapsed(!self."),
+            "闭包里不能再去借 App，要在闭包外先算好折叠位"
+        );
     }
 
     #[test]
     fn tree_auto_hide_selects_floating_overlay_otherwise_docked_panel() {
         let source = include_str!("navop_app.rs");
         let render = source.rsplit("impl Render for NavopApp").next().unwrap();
-        assert!(render.contains("render_floating_tree"));
-        assert!(render.contains("render_docked_connection_tree"));
-        assert!(render.contains("is_auto_hide_tree()"));
-        assert!(
-            render.contains("sidebar_expanded && auto_hide_tree"),
-            "浮层连接树仅应在自动隐藏开启时渲染，避免遮挡终端"
-        );
-        assert!(
-            render.contains("sidebar_expanded && (!auto_hide_tree || home_has_navigation_sidebar)"),
-            "非自动隐藏或全局导航布局时应渲染并排的分割面板"
-        );
+        assert!(render.contains("MountVisibility::Overlay"));
+        assert!(render.contains("resource-overlay-backdrop"));
+        assert!(render.contains("MountVisibility::Visible"));
+        assert!(render.contains("plan_mount_with_navigation_width("));
+        assert!(render.contains("resource_overlay_dismissed"));
+        assert!(render.contains("let overlay_left = px(navigation_width)"));
+        assert!(render.contains(".left(overlay_left)"));
+        assert!(render.contains("set_external_sidebar(external"));
+        assert!(render.contains("set_external_session_nav(external"));
+        assert!(render.contains("settings.set_external_categories(false)"));
     }
 
     #[test]
@@ -2511,10 +3305,14 @@ mod tests {
     fn domain_init_precedes_public_mcp_init() {
         let source = include_str!("navop_app.rs");
         let domains = source.find("app_kit::init_domains(cx)?;").unwrap();
+        let agent_tools = source
+            .find("crate::public_mcp_runtime::init_agent_tools(cx);")
+            .unwrap();
         let public_mcp = source.find("crate::public_mcp_runtime::init(cx);").unwrap();
 
         // 领域初始化里包含 Mongo 原生驱动工厂（`data_domain` 负责），必须早于
-        // 公共 MCP 工具注册表，否则资源池会拿到内嵌驱动。
+        // 公共 MCP 工具注册表与内置 Agent 的工具面，否则资源池会拿到内嵌驱动。
+        assert!(domains < agent_tools);
         assert!(domains < public_mcp);
     }
 
@@ -2842,58 +3640,365 @@ impl Render for NavopApp {
         let dialog_layer = render_dialog_layer(window, cx);
         let notification_layer = render_notification_layer(window, cx);
         let main_content = self.tab_container.clone();
-        // 全局导航布局仍需要 TabContainer 的收起/展开按钮；其他主页布局不重复显示。
-        // home 是 pinned tab，active_tab() 只查普通 tabs，必须用 pinned 通道判断。
-        let home_active = self
-            .tab_container
-            .read(cx)
-            .is_pinned_tab_active_by_id("home");
-        let auto_hide_tree = self.connection_sidebar.read(cx).is_auto_hide_tree();
-        let home_has_navigation_sidebar = home_active
+        let layout = AppSettings::global(cx).app_layout;
+        let (active_key, resource_kind, _) = self.active_resource_metadata(cx);
+        let chrome_palette = crate::chrome_palette::chrome_palette(cx);
+        // A 是跨页图标导航；B 的应用菜单只在主页显示。
+        // 离开主页后不再保留左侧菜单，也不占用工作区宽度。
+        let global_navigation = (layout == AppLayout::GlobalNavigation
+            || active_key == Some("Home"))
+        .then(|| self.render_global_navigation(active_key, window, cx))
+        .flatten();
+        // 两种布局共用外壳，只有 A 需要额外的系统红绿灯专属区域。
+        let global_navigation = global_navigation.map(|navigation| {
+            let navigation_selector = if layout == AppLayout::GlobalNavigation {
+                "application-navigation"
+            } else {
+                "application-navigation-shell"
+            };
+            gpui_component::v_flex()
+                .debug_selector(move || navigation_selector.to_owned())
+                .bg(if layout == AppLayout::GlobalNavigation {
+                    chrome_palette.rail
+                } else {
+                    chrome_palette.menu
+                })
+                .when(layout == AppLayout::GlobalNavigation, |rail| {
+                    rail.w(px(52.)).h_full()
+                })
+                .when(layout == AppLayout::HomeNavigation, |menu| menu.h_full())
+                .flex_shrink_0()
+                .when(layout == AppLayout::GlobalNavigation, |rail| {
+                    rail.child(
+                        div()
+                            .id("macos-navigation-traffic-light-inset")
+                            .debug_selector(|| "macos-navigation-traffic-light-inset".to_owned())
+                            .w_full()
+                            .h(one_ui::theme_geometry().layout.title_bar)
+                            .flex_shrink_0()
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                            .bg(chrome_palette.rail),
+                    )
+                })
+                // 主页布局的 Tab 栏贯通整个窗口，红绿灯避让已经在 Tab 栏内部
+                // （`set_macos_titlebar_inset`）预留过；侧栏列再从下方让出一层
+                // title_bar 高度，等于把品牌区和导航整段往下推了 38px，顶部
+                // 只剩一片空白。这里不再重复留白，侧栏直接贴着 Tab 栏开始。
+                .child(navigation)
+                .into_any_element()
+        });
+        let (resource, is_ssh_workspace, is_local) = resource_kind
+            .map(|resource| (resource, false, false))
+            .unwrap_or_else(|| self.active_resource(cx));
+        let declaration = ResourceDeclaration {
+            resource,
+            is_ssh_workspace,
+            is_local,
+        };
+        let navigation_width = if global_navigation.is_none() {
+            0.
+        } else if layout == AppLayout::HomeNavigation
             && cx
                 .try_global::<GlobalHomePage>()
-                .is_some_and(|global| global.home_page.read(cx).uses_global_navigation_layout());
-        let sidebar_expanded = (!home_active || home_has_navigation_sidebar)
-            && self.connection_sidebar.read(cx).is_expanded();
+                .is_some_and(|home| home.home_page.read(cx).home_sidebar_collapsed())
+        {
+            58.
+        } else if layout == AppLayout::HomeNavigation {
+            184.
+        } else {
+            52.
+        };
+        let settings = AppSettings::global(cx);
+        // 拖动期间用会话内覆盖值，松手后才回落到设置；否则宽度要等保存防抖生效才动。
+        let resource_width_key = crate::resource_mount::stable_width_key(layout, resource);
+        let persisted_resource_width = self
+            .resource_width_drag
+            .as_ref()
+            .filter(|(key, _)| *key == resource_width_key)
+            .map(|(_, width)| *width)
+            .or_else(|| {
+                settings
+                    .resource_widths
+                    .get(resource_width_key.as_str())
+                    .copied()
+            });
+        let plan = plan_mount_with_navigation_width(
+            layout,
+            &declaration,
+            f32::from(window.viewport_size().width),
+            navigation_width,
+            &MountPreferences {
+                desired_visible: self.resource_sidebar_expanded(resource, cx),
+                width: persisted_resource_width,
+            },
+        );
+        // 「浮动侧边栏」开关：连接树浮在内容之上、不占布局宽度；点内容区或
+        // 打开连接后自动收起。其它资源仍是停靠列，浮动与否取决于宽度预算。
+        // 两种外壳布局都支持浮动：图标栏布局同样的位置也在 workspace 左缘，
+        // 只是左偏移换成了 52px 的图标栏，卡片位置由 navigation_width 统一给出。
+        let floating_connection = resource == ResourceKind::Connections
+            && self.connection_sidebar.read(cx).is_auto_hide_tree()
+            && plan.visibility == MountVisibility::Visible;
+        let plan = if floating_connection {
+            crate::resource_mount::ResourceMountPlan {
+                visibility: MountVisibility::Overlay,
+                slot: crate::resource_mount::MountSlot::Overlay,
+                ..plan
+            }
+        } else {
+            plan
+        };
+        let resource_visible = plan.visibility == MountVisibility::Visible
+            || (plan.visibility == MountVisibility::Overlay && !self.resource_overlay_dismissed);
+        // 业务页的宿主模式要在外壳读取 sidebar_contributions 之前确定，
+        // 否则数据库页会先画自己的内嵌树，下一帧才被外壳接管。
+        let external = self.external_primary_sidebar(cx);
         self.tab_container.update(cx, |tabs, cx| {
-            tabs.set_navigation_sidebar_toggle(
-                if home_has_navigation_sidebar {
-                    Some(self.connection_sidebar.read(cx).is_expanded())
-                } else {
-                    (!home_active).then(|| self.connection_sidebar.read(cx).is_expanded())
-                },
+            tabs.set_external_primary_sidebar(external, cx)
+        });
+        // 应用菜单与 Tab 底层分区，活动 Tab 才与 Content 使用相同内容表面。
+        self.tab_container.update(cx, |tabs, cx| {
+            tabs.set_tab_bar_bg_color(chrome_palette.tab_bar, cx);
+            tabs.set_active_tab_bg_color(chrome_palette.content, cx);
+            // 非活动 Tab 铺一层画布色：壳色 Tab 栏上不再是一排看不见的文字，
+            // 悬停时再抬到内容表面，等于预览「点下去会变成什么样」。
+            tabs.set_inactive_tab_bg_color(cx.theme().muted, cx);
+            tabs.set_inactive_tab_hover_color(cx.theme().background, cx);
+            tabs.set_inactive_tab_border_color(cx.theme().border, cx);
+        });
+        let mut resource_element = (!floating_connection)
+            .then(|| {
+                plan.width.and_then(|width| {
+                    let rendered = resource_visible
+                        .then(|| self.render_application_resource(resource, px(width), window, cx))
+                        .flatten()?;
+                    if plan.width.is_some() {
+                        let app = cx.entity();
+                        // 拖动条压在面板右缘上（不占布局宽度）：面板和内容直接相接，
+                        // 分隔线落在面板边框这一像素上，不会在两者之间露出一条缝。
+                        let resize = one_ui::resize_handle::resize_handle::<
+                            one_ui::resize_handle::ResizePanel,
+                            Self,
+                        >(
+                            crate::resource_mount::stable_width_key(layout, resource),
+                            gpui::Axis::Horizontal,
+                        )
+                        .placement(one_ui::resize_handle::HandlePlacement::Left)
+                        .idle_line_color(gpui::transparent_black())
+                        .on_resize(move |position, _, cx| {
+                            app.update(cx, |app, cx| {
+                                app.resize_application_resource(
+                                    resource,
+                                    position,
+                                    gpui::px(width),
+                                    cx,
+                                );
+                            });
+                        });
+                        Some(
+                            gpui::div()
+                                .relative()
+                                .flex_shrink_0()
+                                .h_full()
+                                .w(px(width))
+                                .child(rendered)
+                                .child(resize)
+                                .into_any_element(),
+                        )
+                    } else {
+                        Some(rendered)
+                    }
+                })
+            })
+            .flatten();
+        // 按钮是否可用只看资源和宿主，不看当前是否展开；折叠后仍能再次展开。
+        let has_resource = matches!(
+            plan.visibility,
+            MountVisibility::Visible | MountVisibility::Collapsed | MountVisibility::Overlay
+        );
+        // 主页布局里笔记目录留在页面内部，外壳不接管这块面板（`base_slot` 返回
+        // 空），于是顶部开关既没有面板可管、笔记页自己又不再画折叠把手，目录就
+        // 收不起来了。这里让顶部开关继续表达「笔记目录是否展开」，状态仍存在
+        // 按资源分开的那张表里，笔记页每帧把自己的目录跟着它同步。
+        let inline_notes_nav = (layout == AppLayout::HomeNavigation
+            && resource == ResourceKind::Notes
+            && plan.visibility == MountVisibility::Hidden)
+            .then(|| self.resource_sidebar_expanded(ResourceKind::Notes, cx));
+        // 宿主模式在上面已经同步过，这里直接沿用，避免同一帧两套判定。
+        // 主页标签下，标签栏的开关位用来收起/展开左侧应用菜单；
+        // 其他标签仍交回资源栏，避免两个折叠对象争同一个按钮。
+        let home_menu_expanded = (layout == AppLayout::HomeNavigation
+            && active_key == Some("Home"))
+        .then(|| {
+            cx.try_global::<GlobalHomePage>()
+                .map(|home| !home.home_page.read(cx).home_sidebar_collapsed())
+        })
+        .flatten();
+        // AI 工作台标签下，同一个开关位改驱动工作台自己的会话导航栏；
+        // 外部托管（经典图标布局）时导航栏在外壳里，仍走资源栏通道。
+        let workbench_nav = (layout == AppLayout::HomeNavigation
+            && active_key == Some("AiWorkbench")
+            && !self.external_primary_sidebar(cx))
+        .then(|| {
+            self.tab_container
+                .read(cx)
+                .active_content_snapshot()
+                .and_then(|content| {
+                    content
+                        .view()
+                        .downcast::<ai_chat_view::WorkbenchShell>()
+                        .ok()
+                        .map(|ai| !ai.read(cx).session_nav_collapsed())
+                })
+        })
+        .flatten();
+        // 外壳接管面板时用求解出来的可见性；面板留在页面里时用页面自己的
+        // 折叠位，否则这一页的顶部开关会整块不可见。
+        let inline_navigation = if has_resource {
+            Some(resource_visible)
+        } else {
+            inline_notes_nav
+        };
+        self.tab_container.update(cx, |tabs, cx| {
+            tabs.set_resource_sidebar_toggle_visible(
+                has_resource || inline_navigation.is_some(),
                 cx,
             );
+            tabs.set_navigation_sidebar_toggle(inline_navigation, cx);
+            tabs.set_home_menu_toggle(home_menu_expanded, cx);
+            tabs.set_workbench_nav_toggle(workbench_nav, cx);
         });
-        // 全局导航布局把连接树固定到 TabContainer 左侧；不受自动隐藏设置影响。
-        let docked_tree = sidebar_expanded && (!auto_hide_tree || home_has_navigation_sidebar);
-        let docked_tree_element = docked_tree.then(|| {
-            self.connection_sidebar.update(cx, |sidebar, cx| {
-                sidebar.render_docked_connection_tree(window, cx)
-            })
+        // 同一 TabContainer 只保留一份；外壳分别调用其 Tab 栏与内容 renderer。
+        // 不把整个容器放进上下两个位置，避免重复 Tab 栏和重复内容。
+        main_content.update(cx, |tabs, cx| tabs.set_tab_content_visible(true, cx));
+        let tab_content = main_content.update(cx, |tabs, cx| {
+            tabs.render_tab_content(window, cx).into_any_element()
         });
-        let floating_tree = (sidebar_expanded && auto_hide_tree && !home_has_navigation_sidebar)
-            .then(|| {
-                self.connection_sidebar
-                    .update(cx, |sidebar, cx| sidebar.render_floating_tree(window, cx))
-            });
-        // macOS：浮动树覆盖 tab 栏左侧，需要给红绿灯占位；停靠模式并排渲染则不需要。
-        #[cfg(target_os = "macos")]
-        if sidebar_expanded {
-            let tab_bar_left_padding = if auto_hide_tree {
-                one_ui::theme_geometry()
-                    .layout
-                    .macos_title_bar_content_padding
-            } else {
-                px(0.0)
-            };
-            self.tab_container.update(cx, |tabs, cx| {
-                tabs.set_left_padding(tab_bar_left_padding, cx)
-            });
+        let tab_bar = div()
+            .id("application-tab-bar")
+            .debug_selector(|| "application-tab-bar".to_owned())
+            .flex_shrink_0()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(one_ui::theme_geometry().layout.tab_bar)
+            .w_full()
+            .child(main_content.update(cx, |tabs, cx| {
+                tabs.render_tab_bar(window, cx).into_any_element()
+            }))
+            .into_any_element();
+        let tab_content_host = div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(tab_content)
+            .into_any_element();
+        if let Some(content) = self.tab_container.read(cx).active_content_snapshot() {
+            if let Ok(notes) = content.view().downcast::<notes::NotesView>() {
+                // 目录宿主由外壳接管时页面不画侧栏；留在页面里时（主页布局）把
+                // 顶部开关的折叠位同步过去，让同一个按钮在两种宿主下都有效。
+                let notes_collapsed = !self.resource_sidebar_expanded(ResourceKind::Notes, cx);
+                notes.update(cx, |notes, cx| {
+                    // A 的目录宿主不随折叠改变；收起后由顶部按钮重新展开。
+                    notes.set_external_sidebar(external);
+                    notes.set_sidebar_collapsed(notes_collapsed, cx);
+                    notes.set_external_sidebar_toggle_handler(
+                        cx.try_global::<GlobalNavopApp>().map(|global| {
+                            let app = global.app.clone();
+                            std::rc::Rc::new(move |_: &gpui::Window, cx: &mut gpui::App| {
+                                // 折叠动作会把「外部侧栏」状态转回当前内容视图本身；
+                                // 在视图自己的更新栈里同步做这件事，等于重入更新同一个
+                                // 实体，gpui 会直接 panic（鼠标抬起事件里还会 abort）。
+                                // 推迟到本次事件处理结束之后再改。
+                                let app = app.clone();
+                                cx.defer(move |cx| {
+                                    app.update(cx, |app, cx| app.toggle_application_resource(cx));
+                                });
+                            })
+                                as std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>
+                        }),
+                    );
+                });
+            }
+            if let Ok(settings) = content
+                .view()
+                .downcast::<crate::setting_tab::SettingsPanel>()
+            {
+                // 设置页始终保留其原有分类栏，不借到应用外壳。
+                settings.update(cx, |settings, _| {
+                    settings.set_external_categories(false);
+                });
+            }
+            if let Ok(ai) = content.view().downcast::<ai_chat_view::WorkbenchShell>() {
+                ai.update(cx, |ai, cx| {
+                    ai.set_external_session_nav(external && plan.width.is_some(), cx);
+                    ai.set_external_session_nav_toggle_handler(
+                        cx.try_global::<GlobalNavopApp>().map(|global| {
+                            let app = global.app.clone();
+                            std::rc::Rc::new(move |_: &gpui::Window, cx: &mut gpui::App| {
+                                // 折叠动作会把「外部侧栏」状态转回当前内容视图本身；
+                                // 在视图自己的更新栈里同步做这件事，等于重入更新同一个
+                                // 实体，gpui 会直接 panic（鼠标抬起事件里还会 abort）。
+                                // 推迟到本次事件处理结束之后再改。
+                                let app = app.clone();
+                                cx.defer(move |cx| {
+                                    app.update(cx, |app, cx| app.toggle_application_resource(cx));
+                                });
+                            })
+                                as std::rc::Rc<dyn Fn(&gpui::Window, &mut gpui::App)>
+                        }),
+                    );
+                });
+            }
         }
-        div()
+        #[cfg(target_os = "macos")]
+        self.tab_container.update(cx, |tabs, cx| {
+            // B 的 Tab 栏贯通整个窗口，左上角不再单独预留一层红绿灯区域。
+            tabs.set_macos_titlebar_inset(
+                layout == AppLayout::HomeNavigation || global_navigation.is_none(),
+                cx,
+            );
+            tabs.set_left_padding(
+                if global_navigation.is_some() {
+                    gpui::px(12.)
+                } else {
+                    one_ui::theme_geometry()
+                        .layout
+                        .macos_title_bar_content_padding
+                },
+                cx,
+            )
+        });
+        let overlay = (plan.visibility == MountVisibility::Overlay)
+            .then(|| {
+                if floating_connection {
+                    Some(self.connection_sidebar.update(cx, |sidebar, cx| {
+                        sidebar.render_floating_tree(px(navigation_width), window, cx)
+                    }))
+                } else {
+                    resource_element.take()
+                }
+            })
+            .flatten();
+        let overlay_left = px(navigation_width);
+        let (global_rail, home_menu) = if layout == AppLayout::GlobalNavigation {
+            (global_navigation, None)
+        } else {
+            (None, global_navigation)
+        };
+        let mut embedded_tab_bar = None;
+        let mut full_width_tab_bar = None;
+        if layout == AppLayout::GlobalNavigation {
+            embedded_tab_bar = Some(tab_bar);
+        } else {
+            full_width_tab_bar = Some(tab_bar);
+        }
+        gpui_component::v_flex()
             .size_full()
             .relative()
+            .items_stretch()
             .drag_over::<ExternalPaths>(|element, _, _, cx| {
                 element.bg(cx.theme().primary.opacity(0.08))
             })
@@ -2907,49 +4012,96 @@ impl Render for NavopApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleConnectionSidebar, _, cx| {
-                let expanded = !this.connection_sidebar.read(cx).is_expanded();
-                this.set_connection_sidebar_expanded(expanded, cx);
+                this.toggle_application_resource(cx);
             }))
             .bg(cx.theme().background)
-            .child({
-                gpui_component::h_flex()
-                    .size_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .when_some(docked_tree_element, |layout, tree| layout.child(tree))
+            .when_some(global_rail, |layout, navigation| layout.child(navigation))
+            .child(
+                gpui_component::v_flex()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .left(if layout == AppLayout::GlobalNavigation {
+                        px(52.)
+                    } else {
+                        px(0.)
+                    })
+                    .when(layout == AppLayout::HomeNavigation, |workspace| {
+                        // 顶部 Tab 已在纵向根布局中占位，下方侧栏与 Content 从其底部开始。
+                        workspace.top(one_ui::theme_geometry().layout.tab_bar)
+                    })
+                    .when_some(embedded_tab_bar, |host, tab_bar| {
+                        host.child(
+                            div()
+                                .flex_shrink_0()
+                                .h(one_ui::theme_geometry().layout.tab_bar)
+                                .w_full()
+                                .child(tab_bar),
+                        )
+                    })
                     .child(
-                        div()
+                        gpui_component::h_flex()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
-                            .when(sidebar_expanded && auto_hide_tree, |this| {
-                                this.on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(
-                                        |this, event: &gpui::MouseDownEvent, _window, cx| {
-                                            if !this.connection_sidebar.read(cx).is_expanded() {
-                                                return;
-                                            }
-                                            let layout = one_ui::theme_geometry().layout;
-                                            // The navigation rail is gone; everything below
-                                            // the tab bar on the left now belongs to the
-                                            // tree overlay itself, so any content click
-                                            // below the tab bar dismisses the auto-hide tree.
-                                            let in_terminal = event.position.y > layout.tab_bar;
-                                            if in_terminal {
-                                                this.set_connection_sidebar_expanded(false, cx);
-                                            }
-                                        },
-                                    ),
-                                )
+                            .min_h_0()
+                            .when_some(home_menu, |host, menu| host.child(menu))
+                            .when(plan.visibility == MountVisibility::Visible, |layout| {
+                                layout.when_some(resource_element.take(), |layout, resource| {
+                                    layout.child(resource)
+                                })
                             })
-                            .child(main_content),
-                    )
-            })
-            .when(
-                sidebar_expanded && auto_hide_tree && !home_has_navigation_sidebar,
-                |this| this.when_some(floating_tree, |this, tree| this.child(tree)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .h_full()
+                                    .child(tab_content_host),
+                            ),
+                    ),
             )
+            .children(full_width_tab_bar)
+            .when_some(overlay, |this, resource| {
+                if floating_connection {
+                    // 浮动的连接树：遮罩只盖内容区，点一下就把树收回去；
+                    // 树本身是圆角卡片（见 render_floating_tree），不吃遮罩点击。
+                    return this
+                        .child(
+                            div()
+                                .id("resource-overlay-backdrop")
+                                .absolute()
+                                .top(one_ui::theme_geometry().layout.tab_bar)
+                                .bottom_0()
+                                .right_0()
+                                .left(px(navigation_width))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_connection_sidebar_expanded(false, cx);
+                                })),
+                        )
+                        .child(resource);
+                }
+                this.child(
+                    div()
+                        .id("resource-overlay-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.resource_overlay_dismissed = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(one_ui::theme_geometry().layout.tab_bar)
+                                .bottom_0()
+                                .left(overlay_left)
+                                .id("resource-overlay-content")
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(resource),
+                        ),
+                )
+            })
             .children(sheet_layer)
             .children(dialog_layer)
             .children(notification_layer)

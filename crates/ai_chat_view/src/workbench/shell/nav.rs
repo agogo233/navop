@@ -14,6 +14,7 @@ use gpui_component::{
     input::Input,
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
+    spinner::Spinner,
     v_flex,
 };
 use one_assets::IconName;
@@ -26,12 +27,44 @@ use crate::session_sidebar::{
     SessionSummary, WorkspaceGroup, date_bucket_header, filter_sessions, format_timestamp,
     group_sessions_by_date, group_sessions_by_workspace, now_unix,
 };
-use crate::theme::AgentChatTheme;
+use crate::theme::{AgentChatTheme, with_agent_chat_theme};
 use crate::{
     DefaultAgentChatPanel, acp_session_placeholder, acp_session_row, acp_session_section_header,
 };
 
 impl WorkbenchShell {
+    /// 把原会话导航挂到外部宿主；宽度只作用于这次挂载，不改内嵌导航的持久宽度。
+    pub fn render_external_session_nav(
+        &mut self,
+        width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.external_session_nav {
+            return None;
+        }
+        let theme = self.snapshot(cx);
+        let nav = self.render_session_nav(&theme, cx)?;
+        Some(with_agent_chat_theme(&theme, || {
+            v_flex()
+                .debug_selector(|| "workbench-external-session-nav".to_string())
+                .w(width)
+                .flex_shrink_0()
+                .h_full()
+                .min_h_0()
+                .border_r_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(nav),
+                )
+                .into_any_element()
+        }))
+    }
+
     /// 会话导航：优先用外部注入的视图，否则读 `session_source` 的会话列表。
     pub(super) fn render_session_nav(
         &self,
@@ -121,13 +154,12 @@ impl WorkbenchShell {
                             rows.push(date_bucket_header(bucket, cx).into_any_element());
                         }
                         for summary in sessions {
+                            let selected = current.as_deref() == Some(summary.id.as_str());
+                            // 运行中状态由实时视图提供：外壳读不到视图私有字段，
+                            // 每行现查一次（哈希集查询，量级可忽略）。
+                            let running = panel.read(cx).is_session_running(&summary.id, cx);
                             rows.push(Self::session_row(
-                                summary,
-                                current.as_deref() == Some(summary.id.as_str()),
-                                true,
-                                theme,
-                                &panel,
-                                cx,
+                                summary, selected, running, true, theme, &panel, cx,
                             ));
                         }
                     }
@@ -265,6 +297,7 @@ impl WorkbenchShell {
         let count = group.sessions.len();
         let key = group_key(group);
         let click_key = key.clone();
+        let key_key = key.clone();
         let collapsed = self.group_collapsed(&key);
         let hover_group = SharedString::from(format!(
             "ws-group-hover-{}",
@@ -290,9 +323,18 @@ impl WorkbenchShell {
                 move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
             })
             .hover(|style| style.bg(theme.hover_background()))
+            .focusable()
+            .focus_visible(|style| style.border_1().border_color(theme.accent.opacity(0.65)))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_workspace_group(&click_key, cx)),
             )
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                if sidebar_activation_key(event.keystroke.key.as_str(), &event.keystroke.modifiers)
+                {
+                    this.toggle_workspace_group(&key_key, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 Icon::new(if collapsed {
                     IconName::ChevronRight
@@ -457,9 +499,9 @@ impl WorkbenchShell {
                             .on_click({
                                 let this = this.clone();
                                 let root = root.clone();
-                                move |_, _, cx| {
+                                move |_, window, cx| {
                                     this.update(cx, |this, cx| {
-                                        this.hide_workspace_group(&root, cx);
+                                        this.hide_workspace_group(&root, window, cx);
                                     });
                                 }
                             }),
@@ -476,6 +518,7 @@ impl WorkbenchShell {
     fn session_row(
         summary: &SessionSummary,
         selected: bool,
+        running: bool,
         indented: bool,
         theme: &AgentChatTheme,
         panel: &Entity<DefaultAgentChatPanel>,
@@ -488,8 +531,13 @@ impl WorkbenchShell {
         let element_id = SharedString::from(format!("workbench-session-{}", summary.id));
         let archive_panel = panel.clone();
         let archive_uid = id.clone();
-        // 会话名过长会截断，完整名放 tooltip。
-        let row_tooltip = summary.name.to_string();
+        let key_id = id.clone();
+        let key_workspace_root = workspace_root.clone();
+        // 会话名和主机名过长会截断，完整信息放 tooltip。
+        let row_tooltip = match summary.host.as_ref() {
+            Some(host) => format!("{} · {}", summary.name, host.name),
+            None => summary.name.to_string(),
+        };
         // 有草稿的会话在名字后面点一个点：切走以后还能看出哪条剩着没发出去的东西。
         // 先算成元素再挂上去——`.when` 里现读 `cx` 会和行上其它闭包抢同一个可变借用。
         let draft_dot = panel
@@ -497,7 +545,7 @@ impl WorkbenchShell {
             .session_has_draft(&id, cx)
             .then(|| crate::session_sidebar::draft_dot(&id, cx));
 
-        // Finch 式单行会话条目：名称居左，归档按钮与相对时间居右。
+        // 名称与固定主机归属居左，归档按钮与相对时间居右。
         h_flex()
             .id(element_id)
             .group("session-row")
@@ -512,14 +560,50 @@ impl WorkbenchShell {
             .tooltip(move |window, cx| Tooltip::new(row_tooltip.clone()).build(window, cx))
             .when(selected, |this| this.bg(theme.panel_hover))
             .hover(move |style| style.bg(hover))
+            .focusable()
+            .focus_visible(|style| style.border_1().border_color(theme.accent.opacity(0.65)))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if sidebar_activation_key(
+                        event.keystroke.key.as_str(),
+                        &event.keystroke.modifiers,
+                    ) {
+                        this.open_session_from_list(
+                            &key_id,
+                            key_workspace_root.as_deref(),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(theme.foreground)
-                    .child(summary.name.clone()),
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_sm()
+                            .text_color(theme.foreground)
+                            .child(summary.name.clone()),
+                    )
+                    .when_some(
+                        summary.host.as_ref().map(|host| host.name.clone()),
+                        |this, host_name| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(host_name),
+                            )
+                        },
+                    ),
             )
             .when_some(draft_dot, |this, dot| this.child(dot))
             // 平时隐藏，hover 行时浮现；换用 Archive 图标（Delete 是删除语义）。
@@ -547,7 +631,36 @@ impl WorkbenchShell {
                         }),
                     ),
             )
-            .child(
+            // 右侧信息位：跑着的时候让位给「执行中…」——那才是此刻有用的信息
+            // （相对时间只会一直变旧，反而看不出这条活着）。
+            .child(if running {
+                let debug_selector = format!("workbench-session-running-spinner-{id}");
+                let animation_id =
+                    SharedString::from(format!("workbench-session-running-animation-{id}"));
+                let color = if selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "workbench-session-running-{id}"
+                    )))
+                    .debug_selector(move || debug_selector.clone())
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_0p5()
+                    .text_xs()
+                    .text_color(color)
+                    .child(
+                        Spinner::new()
+                            .small()
+                            .color(color)
+                            .animation_id(animation_id),
+                    )
+                    .child(t!("AgentUi.running").to_string())
+                    .into_any_element()
+            } else {
                 div()
                     .flex_shrink_0()
                     .text_xs()
@@ -557,10 +670,11 @@ impl WorkbenchShell {
                             format!("{} · {}", agent, format_timestamp(summary.updated_at))
                         }
                         None => format_timestamp(summary.updated_at),
-                    }),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_session_from_list(&id, workspace_root.as_deref(), cx);
+                    })
+                    .into_any_element()
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_session_from_list(&id, workspace_root.as_deref(), window, cx);
             }))
             .into_any_element()
     }
@@ -601,6 +715,16 @@ impl WorkbenchShell {
                 .into_any_element(),
         }
     }
+}
+
+/// 侧栏会话行与分组头共用激活键；带修饰键的组合保留给全局快捷键。
+fn sidebar_activation_key(key: &str, modifiers: &gpui::Modifiers) -> bool {
+    matches!(key, "enter" | " ")
+        && !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
 }
 
 /// 折叠表里的组键：工作区根目录；未分组会话用固定键。
@@ -664,5 +788,26 @@ fn reveal_command(root: &str) -> Option<std::process::Command> {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(root);
         Some(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_rows_activate_only_on_unmodified_enter_or_space() {
+        let plain = gpui::Modifiers::default();
+        assert!(sidebar_activation_key("enter", &plain));
+        assert!(sidebar_activation_key(" ", &plain));
+        assert!(!sidebar_activation_key("tab", &plain));
+        assert!(!sidebar_activation_key("escape", &plain));
+
+        let shifted = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(!sidebar_activation_key("enter", &shifted));
+        assert!(!sidebar_activation_key(" ", &shifted));
     }
 }

@@ -1,6 +1,8 @@
 use crate::credential_vault::CredentialVaultView;
 use crate::home_tab::HomePage;
 use crate::license::is_feature_enabled;
+#[cfg(feature = "shell")]
+use crate::monitor_tab::MonitorTab;
 
 use crate::setting_tab::SettingsPanel;
 #[cfg(feature = "shell")]
@@ -193,6 +195,27 @@ impl HomePage {
         });
     }
 
+    pub(crate) fn add_llm_providers_settings_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_container = self.active_tab_container(cx);
+        window.defer(cx, move |window, cx| {
+            tab_container.update(cx, |tc, cx| {
+                tc.activate_or_add_tab_lazy(
+                    "settings-llm-providers",
+                    |win, cx| {
+                        let settings = cx.new(|cx| SettingsPanel::new_llm_providers(win, cx));
+                        TabItem::new("settings-llm-providers", "home", settings)
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+    }
+
     /// 打开原生「团队」tab（团队资料 / 成员 / 团队密钥）。
     ///
     /// 过去这里跳浏览器 dashboard，URL 里还带着 access_token / refresh_token；
@@ -266,6 +289,26 @@ impl HomePage {
                         let view =
                             cx.new(|cx| crate::toolbox_tab::ToolboxTab::new(home, window, cx));
                         TabItem::new("toolbox", "home", view)
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+    }
+
+    #[cfg(feature = "shell")]
+    pub(crate) fn add_monitor_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.active_tab_container(cx);
+        let connections = self.connections.clone();
+        window.defer(cx, move |window, cx| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.activate_or_add_tab_lazy(
+                    "monitor",
+                    |window, cx| {
+                        let view = cx.new(|cx| MonitorTab::new(connections, window, cx));
+                        view.update(cx, |view, cx| view.restart_sampling(cx));
+                        TabItem::new("monitor", "home", view)
                     },
                     window,
                     cx,

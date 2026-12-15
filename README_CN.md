@@ -1,4 +1,3 @@
-
 <div align="center">
   <p><img src="resources/navop-icon.png" alt="Navop" width="120" /></p>
   <h1>Navop</h1>
@@ -34,6 +33,7 @@
     <img src="https://img.shields.io/badge/MQTT-660066?logo=mqtt&logoColor=white" alt="MQTT" />
     <img src="https://img.shields.io/badge/SSH-111827?logo=gnubash&logoColor=white" alt="SSH" />
     <img src="https://img.shields.io/badge/SFTP-2563EB?logo=filezilla&logoColor=white" alt="SFTP" />
+    <img src="https://img.shields.io/badge/SCP-0EA5E9" alt="SCP" />
     <img src="https://img.shields.io/badge/FTP%2FFTPS-3B82F6" alt="FTP/FTPS" />
     <img src="https://img.shields.io/badge/Port%20Forwarding-0F766E" alt="端口转发" />
     <img src="https://img.shields.io/badge/RDP-0078D4" alt="RDP" />
@@ -54,6 +54,21 @@
 
   <p><img src="app.png" alt="Navop 概览" width="820" /></p>
 </div>
+
+## ❤️ 赞助商
+
+<table>
+  <tr>
+    <td align="center" valign="middle" width="340">
+      <a href="https://www.infistar.cc/register?aff=TKUN9HBM&amp;ref_source=link">
+        <img src="resources/sponsors/navop-infistar-zh.png" alt="Navop × Infistar.cc 无限星河" width="320" />
+      </a>
+    </td>
+    <td>
+      Navop × Infistar.cc 无限星河｜一个 API Key，把 Claude、GPT、Gemini、Grok、DeepSeek 等模型接入 Navop，用于 SQL 生成和 AI 对话。低至官方 0.1 折，省 99%；官方渠道，每个模型都能验真。200+ 模型、16 个品牌；上千线路安全冗余自动切换。<a href="https://www.infistar.cc/register?aff=TKUN9HBM&amp;ref_source=link">通过 Navop 专属链接注册，领取人民币 5 元体验额度</a>。
+    </td>
+  </tr>
+</table>
 
 ## Navop 是什么
 
@@ -83,7 +98,7 @@ Navop 是一个面向数据库、服务器与 AI 的原生桌面工作台。数�
 - **数据库** —— MySQL、PostgreSQL、MariaDB、SQLite、DuckDB、SQL Server、Oracle、ClickHouse、TDengine；达梦、金仓、GBase、OceanBase、openGauss、IoTDB、Oscar 通过扩展驱动接入。SQL 编辑器、执行计划、导入导出、结构与数据比较、ER 图。
 - **Redis / MongoDB / MQTT** —— Key 与文档浏览，以及通过扩展提供的 MQTT 订阅与发布。
 - **SSH 与终端** —— 本地/远程终端、分屏、快捷命令、广播输入、会话录制与可搜索日志。
-- **文件与远程访问** —— SFTP/FTP/FTPS 与远程编辑、端口转发、X11、RDP/VNC、Telnet、串口。
+- **文件与远程访问** —— SFTP/SCP/FTP/FTPS 与远程编辑、端口转发、X11、RDP/VNC、Telnet、串口。
 - **AI 与自动化** —— SQL 生成与分析、图表、终端协助、ACP Agent（Codex、Claude Code、OpenCode）、Agent Hub 与 Public MCP。
 - **桌面与团队** —— 原生主题、English/简体中文/繁體中文、加密同步、共享连接、扩展市场与 Markdown 笔记。
 
@@ -168,9 +183,9 @@ cargo fmt --check
 Navop 由个人长期维护。Star、聚焦的小型 PR 和 Bug 报告都有助于项目持续发展。
 
 - [反馈 Bug 或提出功能建议](https://github.com/feigeCode/navop/issues)
+- 社区：[LINUX DO](https://linux.do)，佬友们的聚集地
 - QQ 群：[860670605](https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=860670605)
 - 微信群：[加入](https://docs.qq.com/doc/DVEFFd2RnSnJLcFBD)
-- 旧版 OnetCli 仓库：[feigeCode/onetcli](https://github.com/feigeCode/onetcli)
 
 ## Star History
 
@@ -184,7 +199,10 @@ Navop 由个人长期维护。Star、聚焦的小型 PR 和 Bug 报告都有助�
 
 ## 致谢
 
-ER 图渲染基于 [ferrum-flow](https://github.com/tu6ge/ferrum-flow.git)。
+- ER 图渲染基于 [ferrum-flow](https://github.com/tu6ge/ferrum-flow)。
+- 笔记（Notes）的 Markdown 编辑与渲染基于 [Velotype](https://github.com/manyougz/velotype)。
+- SSH 客户端基于 [russh](https://github.com/Eugeny/russh)，Navop 内部使用打过补丁的 `v0.65.4-navop.1`。
+- 终端模拟器内核使用 [Alacritty](https://github.com/alacritty/alacritty) 的 `alacritty_terminal` crate，负责 VT 解析、grid 与 scrollback。
 
 ## 许可证
 

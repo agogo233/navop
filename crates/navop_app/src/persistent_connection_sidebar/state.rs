@@ -60,6 +60,12 @@ impl PersistentConnectionSidebar {
         }
     }
 
+    /// 外壳资源栏拖动只改内存宽度；拖动结束时统一保存，避免每个 mouse move 写文件。
+    #[cfg(feature = "shell")]
+    pub(crate) fn set_application_resource_width(&mut self, width: Pixels) {
+        self.tree_width = width;
+    }
+
     /// 更新连接树宽度（仅内存），拖拽结束或达到阈值时再落盘。
     pub(super) fn set_tree_width(&mut self, width: Pixels, cx: &mut gpui::Context<Self>) {
         if self.tree_width != width {
@@ -94,10 +100,21 @@ impl PersistentConnectionSidebar {
         }
     }
 
-    pub(super) fn collapse_all_groups(&mut self, cx: &mut gpui::Context<Self>) {
+    pub(super) fn all_groups_collapsed(&self, cx: &gpui::App) -> bool {
+        let home = self.home_page.read(cx);
+        !home.workspaces.is_empty()
+            && home
+                .workspaces
+                .iter()
+                .all(|workspace| workspace.sidebar_collapsed)
+    }
+
+    pub(super) fn toggle_all_groups_collapsed(&mut self, cx: &mut gpui::Context<Self>) {
+        let collapse = !self.all_groups_collapsed(cx);
         self.home_page.update(cx, |home, cx| {
-            home.set_all_workspaces_sidebar_collapsed(true, cx);
+            home.set_all_workspaces_sidebar_collapsed(collapse, cx);
         });
+        cx.notify();
     }
 
     fn persist_tree_state(&self, cx: &mut gpui::Context<Self>) {

@@ -33,6 +33,7 @@
     <img src="https://img.shields.io/badge/MQTT-660066?logo=mqtt&logoColor=white" alt="MQTT" />
     <img src="https://img.shields.io/badge/SSH-111827?logo=gnubash&logoColor=white" alt="SSH" />
     <img src="https://img.shields.io/badge/SFTP-2563EB?logo=filezilla&logoColor=white" alt="SFTP" />
+    <img src="https://img.shields.io/badge/SCP-0EA5E9" alt="SCP" />
     <img src="https://img.shields.io/badge/FTP%2FFTPS-3B82F6" alt="FTP/FTPS" />
     <img src="https://img.shields.io/badge/Port%20Forwarding-0F766E" alt="Port Forwarding" />
     <img src="https://img.shields.io/badge/RDP-0078D4" alt="RDP" />
@@ -53,6 +54,26 @@
 
   <p><img src="app.png" alt="Navop overview" width="820" /></p>
 </div>
+
+## ❤️ Sponsors
+
+<table>
+  <tr>
+    <td align="center" valign="middle" width="340">
+      <a href="https://www.infistar.cc/register?aff=TKUN9HBM&amp;ref_source=link">
+        <img src="resources/sponsors/navop-infistar-en.png" alt="Navop × Infistar.cc" width="320" />
+      </a>
+    </td>
+    <td>
+      Navop × Infistar.cc | Use one API key for Claude, GPT, Gemini, Grok, DeepSeek, and more in Navop’s SQL generation and AI chat.
+      <ul>
+        <li>Save up to 99% off official pricing. All models come from official channels and can be verified.</li>
+        <li>200+ models from 16 brands, with 1,000+ redundant routes and automatic failover.</li>
+        <li><a href="https://www.infistar.cc/register?aff=TKUN9HBM&amp;ref_source=link">Sign up through Navop’s link and get CNY 5 in trial credit</a></li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
 ## What Navop is
 
@@ -82,7 +103,7 @@ Why it is built this way:
 - **Databases** — MySQL, PostgreSQL, MariaDB, SQLite, DuckDB, SQL Server, Oracle, ClickHouse, TDengine; Dameng, KingbaseES, GBase, OceanBase, openGauss, IoTDB, and Oscar via extension drivers. SQL editor with plans, import/export, schema and data compare, ER diagrams.
 - **Redis, MongoDB, MQTT** — key/value and document browsing plus MQTT pub/sub through an extension.
 - **SSH and terminals** — local and remote shells, split panes, quick commands, broadcast input, session recording, and searchable logs.
-- **Files and remote access** — SFTP/FTP/FTPS with remote editing, port forwarding, X11, RDP/VNC, Telnet, and serial.
+- **Files and remote access** — SFTP/SCP/FTP/FTPS with remote editing, port forwarding, X11, RDP/VNC, Telnet, and serial.
 - **AI and automation** — SQL generation and analysis, charts, terminal help, ACP agents (Codex, Claude Code, OpenCode), Agent Hub, and Public MCP.
 - **Desktop and teams** — native themes, English/简体中文/繁體中文, encrypted sync, shared connections, extension marketplace, and Markdown notes.
 
@@ -167,9 +188,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete development guide.
 Navop is maintained independently. Stars, focused pull requests, and bug reports all help sustain the project.
 
 - [Report a bug or request a feature](https://github.com/feigeCode/navop/issues)
+- Community: [LINUX DO](https://linux.do) — where Chinese-speaking developers hang out
 - QQ Group: [860670605](https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=860670605)
 - WeChat Group: [Join](https://docs.qq.com/doc/DVEFFd2RnSnJLcFBD)
-- Legacy OnetCli repository: [feigeCode/onetcli](https://github.com/feigeCode/onetcli)
 
 ## Star History
 
@@ -183,7 +204,10 @@ Navop is maintained independently. Stars, focused pull requests, and bug reports
 
 ## Credits
 
-ER diagram rendering is based on [ferrum-flow](https://github.com/tu6ge/ferrum-flow.git).
+- ER diagram rendering is based on [ferrum-flow](https://github.com/tu6ge/ferrum-flow).
+- Markdown editing and rendering in Notes is based on [Velotype](https://github.com/manyougz/velotype).
+- The SSH client is built on [russh](https://github.com/Eugeny/russh), patched in Navop as `v0.65.4-navop.1`.
+- The terminal emulator core uses [Alacritty](https://github.com/alacritty/alacritty)'s `alacritty_terminal` crate for VT parsing, grid, and scrollback.
 
 ## License
 

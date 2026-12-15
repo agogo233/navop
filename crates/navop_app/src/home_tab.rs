@@ -34,7 +34,9 @@ use one_core::key_storage;
 use one_core::keybindings::{action_id, rebind_keybindings, shortcuts_for};
 use one_core::license::Feature;
 use one_core::popup_window::{PopupWindowOptions, open_reusable_popup_window};
-use one_core::settings::{AppSettings, HomeConnectionLayout, SyncProvider};
+use one_core::settings::{
+    AppLayout, AppSettings, ConnectionManagementView, HomeConnectionLayout, SyncProvider,
+};
 use one_core::storage::traits::Repository;
 use one_core::storage::{
     ActiveConnections, ConnectionRepository, ConnectionType, CredentialResolutionError,
@@ -94,6 +96,26 @@ pub enum ConnectionLayout {
     Navigation,
 }
 
+impl From<ConnectionManagementView> for ConnectionLayout {
+    fn from(layout: ConnectionManagementView) -> Self {
+        match layout {
+            ConnectionManagementView::Card => Self::Card,
+            ConnectionManagementView::List => Self::List,
+            ConnectionManagementView::Tree => Self::Tree,
+        }
+    }
+}
+
+impl From<ConnectionLayout> for ConnectionManagementView {
+    fn from(layout: ConnectionLayout) -> Self {
+        match layout {
+            ConnectionLayout::Card | ConnectionLayout::Navigation => Self::Card,
+            ConnectionLayout::List => Self::List,
+            ConnectionLayout::Tree => Self::Tree,
+        }
+    }
+}
+
 impl From<HomeConnectionLayout> for ConnectionLayout {
     fn from(layout: HomeConnectionLayout) -> Self {
         match layout {
@@ -139,7 +161,8 @@ impl HomePage {
         sidebar: Entity<crate::persistent_connection_sidebar::PersistentConnectionSidebar>,
         cx: &mut Context<Self>,
     ) {
-        self.connection_sidebar = Some(sidebar);
+        self.sidebar_collapsed = !AppSettings::global(cx).home_navigation_menu_expanded;
+        self.connection_sidebar = Some(sidebar.clone());
         self.sync_sidebar_home_embedded(cx);
     }
 
@@ -167,8 +190,12 @@ impl HomePage {
         cx.notify();
     }
 
-    pub(crate) fn uses_global_navigation_layout(&self) -> bool {
-        self.connection_layout == ConnectionLayout::Navigation
+    pub(crate) fn home_sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub(crate) fn uses_global_navigation_layout(cx: &App) -> bool {
+        AppSettings::global(cx).app_layout == AppLayout::GlobalNavigation
     }
 }
 
@@ -179,6 +206,9 @@ pub struct HomePage {
     /// 连接类型筛选条的动态布局状态（可见类型数量按容器宽度实测决定）。
     connection_type_filter: connection_type_filter_bar::ConnectionTypeFilterBar,
     connection_layout: ConnectionLayout,
+    /// 全局导航布局中，主页与完整连接管理页共用同一份数据与标签状态。
+    pub(crate) navigation_connection_manager_open: bool,
+    search_placeholder: SharedString,
     sidebar_collapsed: bool,
     collapsed_groups: HashSet<Option<i64>>,
     recent_collapsed: bool,
@@ -195,6 +225,13 @@ pub struct HomePage {
     pub(crate) selected_connection_id: Option<i64>,
     /// 批量操作选择状态；卡片/列表/树三种布局共享（参考常驻侧栏连接树）。
     pub(crate) connection_selection: connection_selection::ConnectionSelection,
+    /// 批量模式下的按住左键拖动取反状态（#560：划过即切换选中）。
+    pub(crate) drag_selection: connection_selection::DragSelection,
+    /// 连接卡片的远端资源占用缓存（#279，后台 SSH 采集）。
+    #[cfg(feature = "shell")]
+    pub(crate) host_metrics: host_metrics::HostMetricsCache,
+    /// 拖动结束后吞掉紧随其后的 click，避免整段选择被替换成单个连接。
+    pub(crate) suppress_next_click: bool,
     pub(crate) filtered_workspace_ids: HashSet<i64>,
     pub(crate) workspace_filter_open: bool,
     pub(crate) account_menu_open: bool,
@@ -220,6 +257,8 @@ pub struct HomePage {
     auth_error: Option<String>,
     /// 启动恢复主密钥失败后，在首帧延迟弹出解锁对话框。
     master_key_unlock_prompt_pending: bool,
+    /// 主密钥就绪后才安装标签恢复；避免用未解密的连接配置恢复数据库标签。
+    tab_restore_installed: bool,
     /// 防止主密钥对话框被启动提示和用户点击重复打开。
     master_key_dialog_open: bool,
     /// 卡片 / 连接行的双击判定：只认同一元素上紧邻的两次点击，
@@ -277,10 +316,14 @@ mod encryption;
 mod grid;
 mod home_layout;
 mod home_shortcuts;
+#[cfg(feature = "shell")]
+mod host_metrics;
 mod keybindings;
 mod lifecycle;
 #[cfg(feature = "shell")]
 mod local_terminal;
+#[cfg(feature = "shell")]
+pub(crate) use local_terminal::{launch_target_descriptor, wsl_distro_item_label};
 mod navigation;
 mod recent;
 mod render;
@@ -289,7 +332,6 @@ mod sidebar_navigation;
 mod sync_route;
 mod team_permissions;
 mod toolbar;
-mod workbench;
 mod workspace;
 mod workspace_filter;
 
@@ -320,3 +362,25 @@ pub(crate) use team_permissions::TeamPermissionSnapshot;
 use sync_route::sync_route_for_provider;
 #[cfg(test)]
 mod tests;
+
+#[cfg(not(feature = "shell"))]
+impl HomePage {
+    /// 没有 shell 能力时不采集远端资源，卡片和列表上不显示这一行。
+    pub(crate) fn render_host_metrics_detail(
+        &self,
+        _connection: &StoredConnection,
+        _id_prefix: &str,
+        _cx: &App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_host_metrics_strip(
+        &self,
+        _connection: &StoredConnection,
+        _cx: &App,
+    ) -> bool {
+        false
+    }
+}

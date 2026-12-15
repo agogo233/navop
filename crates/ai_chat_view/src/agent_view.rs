@@ -18,8 +18,8 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_runtime::{
     AgentResourceScope, HistoryItem, ResourceCatalog, ResourceContext, ResourceId, ResourceKind,
-    ResourceRef, Runtime, RuntimeEvent, RuntimeEventReceiver, SessionId, TaskKind, ToolCallId,
-    ToolExecutionMode, ToolRegistry, TurnId, UserInput,
+    ResourceRef, Runtime, RuntimeEvent, RuntimeEventReceiver, SessionHost, SessionId, TaskKind,
+    ToolCallId, ToolExecutionMode, ToolRegistry, TurnId, UserInput,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -42,7 +42,9 @@ use gpui_component::{
 use one_assets::IconName;
 #[cfg(not(test))]
 use one_core::gpui_tokio::Tokio;
-use one_core::llm::{GlobalProviderState, LlmConnector, LlmProvider, ProviderConfig};
+use one_core::llm::{
+    GlobalProviderState, LlmConnector, LlmProvider, ProviderConfig, ReasoningEffort,
+};
 use one_core::settings::{AiChatBackendSelection, AiChatToolExecutionMode, AppSettings};
 use one_core::sidebar_contribution::SidebarPlacement;
 use one_ui::{IconButton, IconButtonRole, PanelHeader, PanelHeaderVariant};
@@ -74,7 +76,7 @@ use crate::agent_cards::{
 };
 use crate::agent_skills::AgentSkillState;
 use crate::agent_transcript::AgentTranscript;
-use crate::bridge::build_runtime_from_llm_provider;
+use crate::bridge::{build_runtime_from_llm_provider, build_unconfigured_runtime};
 use crate::code_block::{CodeBlockAction, CodeBlockActionRegistry};
 use crate::command_palette::{
     CloseCommandPalette, PALETTE_PAGE_STEP, PaletteSelectFirst, PaletteSelectLast,
@@ -88,11 +90,12 @@ use crate::find_shortcut::{
 use crate::input::composer_chrome::CONTAINER_PADDING_BOTTOM;
 use crate::input::{
     AcpAgentInput, AgentComposerContext, AgentInput, AgentInputEvent, ComposerAgentOption,
-    ComposerBranchOption, ComposerMenuOption, ComposerModelOption, ComposerPlanItem,
-    ComposerResourcePoolItem, ComposerResourcePoolSummary, ComposerResourceSourceOption,
-    ComposerResourceTypeFilter, ComposerScope, ComposerSkillItem, ComposerSkillSummary,
-    ComposerSubAgentItem, ComposerTarget, ComposerWorkspaceInfo, ComposerWorkspaceOption,
-    ComposerWorktreeState, MentionItem, QueuedPromptPreview, SlashCommandItem,
+    ComposerBranchOption, ComposerMenuOption, ComposerModelGuide, ComposerModelOption,
+    ComposerPlanItem, ComposerResourcePoolItem, ComposerResourcePoolSummary,
+    ComposerResourceSourceOption, ComposerResourceTypeFilter, ComposerScope, ComposerSkillItem,
+    ComposerSkillSummary, ComposerSubAgentItem, ComposerTarget, ComposerWorkspaceInfo,
+    ComposerWorkspaceOption, ComposerWorktreeState, MentionItem, QueuedPromptPreview,
+    SlashCommandItem,
 };
 use crate::message::ChatMessageUI;
 use crate::message_turn_view::{
@@ -101,6 +104,7 @@ use crate::message_turn_view::{
 use crate::message_view::{MessageListLayout, render_running_activity};
 use crate::pending_submission::{PendingSubmission, PendingSubmissions};
 use crate::persistence;
+use crate::reasoning_effort::{effort_label, parse_effort_id};
 use crate::resource_display::first_visible_alias;
 use crate::session_shortcut::{NavigateSessionBack, NavigateSessionForward, ToggleSessionSwitcher};
 use crate::session_sidebar::{self, SessionRowStyle, SessionSummary};
@@ -194,9 +198,13 @@ pub enum AgentChatViewEvent {
     },
 }
 
-/// 根据模型选项构建对应运行时。
-pub type AgentRuntimeFactory =
-    Arc<dyn Fn(&ComposerModelOption) -> anyhow::Result<Arc<Runtime>> + Send + Sync + 'static>;
+/// 根据模型选项与思考级别构建对应运行时。
+pub type AgentRuntimeFactory = Arc<
+    dyn Fn(&ComposerModelOption, Option<ReasoningEffort>) -> anyhow::Result<Arc<Runtime>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// 每轮发送前重建资源上下文的回调。
 ///
@@ -231,6 +239,8 @@ pub type ContextAttachmentProvider = Arc<dyn Fn(&App) -> Option<ContextAttachmen
 
 const MAX_CACHED_SESSION_TRANSCRIPTS: usize = 32;
 const MAX_RUNTIME_EVENT_BATCH_SIZE: usize = 64;
+/// 流式 UI 最多约每 120ms 提交一次；运行事件仍逐条归约，终态不等待。
+const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(120);
 
 fn runtime_event_matches_session(event: &RuntimeEvent, session_filter: Option<&SessionId>) -> bool {
     session_filter.is_none_or(|session_id| {
@@ -291,6 +301,253 @@ fn collect_ready_runtime_events(
         }
     }
     batch
+}
+
+/// 收取一个流式展示帧。事件转录仍逐条执行；这里只限制 UI 提交的频率。
+///
+/// 终态 / 审批就绪时会带着已经积累的增量立即返回。通道 closed 时也要先交出
+/// 已收到的事件，下一圈才退出，不能丢掉最后一条终态。
+async fn receive_runtime_frame(
+    executor: &gpui::BackgroundExecutor,
+    rx: &mut RuntimeEventReceiver,
+    session_filter: Option<&SessionId>,
+) -> Option<RuntimeEventBatch> {
+    let first = match rx.recv().await {
+        Ok(event) => event,
+        Err(RecvError::Lagged(skipped)) => {
+            return Some(RuntimeEventBatch {
+                events: Vec::new(),
+                skipped,
+            });
+        }
+        Err(RecvError::Closed) => return None,
+    };
+    if runtime_event_bypasses_stream_frame(&first) {
+        return Some(collect_ready_runtime_events(rx, first, session_filter));
+    }
+
+    let frame_started = std::time::Instant::now();
+    let mut batch = collect_ready_runtime_events(rx, first, session_filter);
+    if batch.skipped > 0
+        || batch.events.len() >= MAX_RUNTIME_EVENT_BATCH_SIZE
+        || batch
+            .events
+            .last()
+            .is_some_and(runtime_event_bypasses_stream_frame)
+    {
+        return Some(batch);
+    }
+    loop {
+        let remaining = STREAM_FRAME_INTERVAL.saturating_sub(frame_started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        // cx.spawn 走 GPUI 调度器，主线程不在 Tokio reactor 内。
+        let receive = rx.recv();
+        let frame_timer = executor.timer(remaining);
+        futures::pin_mut!(receive, frame_timer);
+        match futures::future::select(receive, frame_timer).await {
+            futures::future::Either::Right(((), _))
+            | futures::future::Either::Left((Err(RecvError::Closed), _)) => break,
+            futures::future::Either::Left((Err(RecvError::Lagged(skipped)), _)) => {
+                batch.skipped = batch.skipped.saturating_add(skipped);
+                break;
+            }
+            futures::future::Either::Left((Ok(event), _)) => {
+                if !runtime_event_matches_session(&event, session_filter) {
+                    continue;
+                }
+                let complete = stream_frame_complete(frame_started.elapsed(), &event);
+                batch.events.push(event);
+                if complete || batch.events.len() >= MAX_RUNTIME_EVENT_BATCH_SIZE {
+                    break;
+                }
+            }
+        }
+    }
+    Some(batch)
+}
+
+/// 终态、审批和错误必须绕过流式帧，不能让用户多等 120ms。
+fn runtime_event_bypasses_stream_frame(event: &RuntimeEvent) -> bool {
+    matches!(
+        event,
+        RuntimeEvent::Status { .. }
+            | RuntimeEvent::NeedUserInput { .. }
+            | RuntimeEvent::ToolApprovalResolved { .. }
+            | RuntimeEvent::TurnCompleted { .. }
+            | RuntimeEvent::TurnCancelled { .. }
+            | RuntimeEvent::TurnFailed { .. }
+    )
+}
+
+fn stream_frame_complete(elapsed: Duration, latest_event: &RuntimeEvent) -> bool {
+    runtime_event_bypasses_stream_frame(latest_event) || elapsed >= STREAM_FRAME_INTERVAL
+}
+
+#[cfg(test)]
+mod stream_frame_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[test]
+    fn critical_events_bypass_stream_frames() {
+        for event in [
+            RuntimeEvent::TurnCompleted {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                answer: None,
+            },
+            RuntimeEvent::TurnCancelled {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+            },
+            RuntimeEvent::Status {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                title: "working".into(),
+                is_done: false,
+            },
+            RuntimeEvent::NeedUserInput {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                question: "approve?".into(),
+                pending_tool_call_id: None,
+                tool_name: None,
+                arguments: None,
+                pending_tool_calls: Vec::new(),
+            },
+            RuntimeEvent::ToolApprovalResolved {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                call_id: "call-1".into(),
+                approved: true,
+            },
+            RuntimeEvent::TurnFailed {
+                session_id: SessionId::from_string("session"),
+                turn_id: TurnId::new(),
+                reason: "failed".into(),
+            },
+        ] {
+            assert!(runtime_event_bypasses_stream_frame(&event));
+            assert!(stream_frame_complete(Duration::ZERO, &event));
+        }
+    }
+
+    #[test]
+    fn ordinary_deltas_flush_pending_content_before_starting_a_new_frame() {
+        let event = RuntimeEvent::AssistantMessageDelta {
+            session_id: SessionId::from_string("session"),
+            turn_id: TurnId::new(),
+            delta: "delta".into(),
+        };
+        assert!(!stream_frame_complete(Duration::from_millis(30), &event));
+        assert!(!stream_frame_complete(Duration::from_millis(119), &event));
+        assert!(stream_frame_complete(Duration::from_millis(120), &event));
+    }
+
+    #[gpui::test]
+    async fn stream_frame_stops_at_an_immediately_ready_terminal_event(cx: &mut TestAppContext) {
+        let executor = cx.background_executor.clone();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let session_id = SessionId::from_string("frame-session");
+        let turn_id = TurnId::from_string("frame-turn");
+        for index in 0..3 {
+            tx.send(RuntimeEvent::AssistantMessageDelta {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                delta: index.to_string(),
+            })
+            .unwrap();
+        }
+        tx.send(RuntimeEvent::TurnCompleted {
+            session_id,
+            turn_id,
+            answer: None,
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        let batch = receive_runtime_frame(&executor, &mut rx, None)
+            .await
+            .expect("终态不能丢");
+        assert_eq!(4, batch.events.len());
+        assert!(matches!(
+            batch.events.last(),
+            Some(RuntimeEvent::TurnCompleted { .. })
+        ));
+        assert!(
+            started.elapsed() < STREAM_FRAME_INTERVAL,
+            "已就绪的终态必须绕过剩余帧等待"
+        );
+    }
+
+    #[gpui::test]
+    async fn stream_frame_coalesces_bursty_deltas_within_the_deadline(cx: &mut TestAppContext) {
+        let executor = cx.background_executor.clone();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let session_id = SessionId::from_string("frame-session");
+        let turn_id = TurnId::from_string("frame-turn");
+        let mut frames = Vec::new();
+        for index in 0..24 {
+            tx.send(RuntimeEvent::AssistantMessageDelta {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                delta: index.to_string(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        while let Some(frame) = receive_runtime_frame(&executor, &mut rx, None).await {
+            frames.push(frame.events.len());
+        }
+        assert_eq!(24, frames.iter().sum::<usize>());
+        assert!(
+            frames.len() <= 3,
+            "120ms 内的突发增量不应每个都触发一帧：{frames:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn stream_frame_waits_on_the_gpui_scheduler_without_a_tokio_reactor(
+        cx: &mut TestAppContext,
+    ) {
+        let executor = cx.background_executor.clone();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        tx.send(RuntimeEvent::AssistantMessageDelta {
+            session_id: SessionId::from_string("frame-session"),
+            turn_id: TurnId::from_string("frame-turn"),
+            delta: "first".into(),
+        })
+        .unwrap();
+        let frame = receive_runtime_frame(&executor, &mut rx, None)
+            .await
+            .expect("普通流式事件应在 GPUI 帧尾返回，而不是要求 Tokio reactor");
+        assert_eq!(1, frame.events.len());
+    }
+
+    #[gpui::test]
+    async fn stream_frame_returns_final_event_before_channel_close(cx: &mut TestAppContext) {
+        let executor = cx.background_executor.clone();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        tx.send(RuntimeEvent::TurnCancelled {
+            session_id: SessionId::from_string("frame-session"),
+            turn_id: TurnId::from_string("frame-turn"),
+        })
+        .unwrap();
+        drop(tx);
+        let batch = receive_runtime_frame(&executor, &mut rx, None)
+            .await
+            .expect("关闭通道不能吞掉最后的终态");
+        assert!(matches!(
+            batch.events.as_slice(),
+            [RuntimeEvent::TurnCancelled { .. }]
+        ));
+        assert!(
+            receive_runtime_frame(&executor, &mut rx, None)
+                .await
+                .is_none()
+        );
+    }
 }
 
 /// 当前驱动后端:自研内核(One_Agent)或外部 ACP agent。
@@ -978,6 +1235,7 @@ impl RuntimeBinding {
     fn switch_model(
         &mut self,
         option: &ComposerModelOption,
+        reasoning_effort: Option<ReasoningEffort>,
         resources: &ResourceContext,
     ) -> anyhow::Result<bool> {
         let Some(factory) = &self.runtime_factory else {
@@ -988,7 +1246,7 @@ impl RuntimeBinding {
             .runtime
             .session(&self.session_id)
             .map(|session| session.snapshot());
-        let runtime = factory(option)?;
+        let runtime = factory(option, reasoning_effort)?;
         let session = match snapshot {
             Some(snapshot) => runtime.restore_session(snapshot),
             None => runtime.create_session(resources.clone()),
@@ -1002,15 +1260,14 @@ impl RuntimeBinding {
 
 /// 工作台外壳注入工具条的侧栏开关：状态读取与切换动作都由外壳提供。
 ///
-/// 图标状态在每次渲染时经 `nav_collapsed` / `right_open` 闭包实时求值，
-/// 动作闭包经外壳弱引用回调——外壳与面板互不强持有，销毁顺序无关。
-/// 面板会暂存注入值：内层视图是异步构建的，注入可能早于视图存在。
+/// 图标状态在每次渲染时经 `right_open` 闭包实时求值，动作闭包经外壳弱引用
+/// 回调——外壳与面板互不强持有，销毁顺序无关。面板会暂存注入值：内层视图是
+/// 异步构建的，注入可能早于视图存在。
+///
+/// 会话导航栏的开关不在这里：宿主外壳的标签栏已经提供同一个面板左缘开关，
+/// 工具条再放一个就是重复入口。
 #[derive(Clone)]
 pub struct WorkbenchSidebarToggles {
-    /// 会话导航栏是否处于收起态。
-    pub nav_collapsed: std::sync::Arc<dyn Fn(&gpui::App) -> bool + 'static>,
-    /// 切换会话导航栏。
-    pub toggle_nav: std::sync::Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>,
     /// 右侧标签组是否处于展开态（有标签且未被收起，放大视为展开）。
     pub right_open: std::sync::Arc<dyn Fn(&gpui::App) -> bool + 'static>,
     /// 切换右侧标签组。
@@ -1091,6 +1348,12 @@ pub struct AgentChatViewConfig {
     pub theme: Option<AgentChatTheme>,
     /// ACP、资源浏览和工作区工具共用根目录。
     pub workspace_root: Option<std::path::PathBuf>,
+    /// 宿主注入的起手态推广位（例如合作方接入入口）；`None` 表示不展示。
+    ///
+    /// 文案与地址都由宿主给全，`ai_chat_view` 不认具体厂商。
+    pub empty_state_promo: Option<crate::empty_state::EmptyStatePromo>,
+    /// 输入框还没有任何模型可选时注入的引导项（如合作方领额度入口）。
+    pub empty_model_guide: Option<ComposerModelGuide>,
 }
 
 impl AgentChatViewConfig {
@@ -1116,6 +1379,8 @@ impl AgentChatViewConfig {
             acp_agents: Vec::new(),
             theme: None,
             workspace_root: None,
+            empty_state_promo: None,
+            empty_model_guide: None,
         }
     }
 
@@ -1174,6 +1439,18 @@ impl AgentChatViewConfig {
         self
     }
 
+    /// 注入起手态推广位（宿主决定文案与地址，见 [`crate::empty_state::EmptyStatePromo`]）。
+    pub fn with_empty_state_promo(mut self, promo: crate::empty_state::EmptyStatePromo) -> Self {
+        self.empty_state_promo = Some(promo);
+        self
+    }
+
+    /// 输入框还没有模型可选时，摆一条宿主给的引导项（点开外部链接）。
+    pub fn with_empty_model_guide(mut self, guide: ComposerModelGuide) -> Self {
+        self.empty_model_guide = Some(guide);
+        self
+    }
+
     pub fn with_models(
         mut self,
         model_options: Vec<ComposerModelOption>,
@@ -1196,8 +1473,9 @@ impl AgentChatViewConfig {
         provider_configs: Vec<ProviderConfig>,
         registry: ToolRegistry,
     ) -> anyhow::Result<Self> {
-        let specs = runtime_specs_from_provider_configs(provider_configs, registry)?;
-        Self::from_runtime_specs(resources, mentions, specs)
+        let fallback_registry = registry.clone();
+        let specs = runtime_specs_from_provider_configs(provider_configs, registry);
+        Self::from_runtime_specs(resources, mentions, specs, fallback_registry)
     }
 
     /// 用 `GlobalProviderState` 创建 Agent tab 配置,复用 provider 缓存与全局代理设置。
@@ -1208,23 +1486,36 @@ impl AgentChatViewConfig {
         registry: ToolRegistry,
         provider_state: GlobalProviderState,
     ) -> anyhow::Result<Self> {
+        let fallback_registry = registry.clone();
         let specs =
-            runtime_specs_from_provider_state(provider_configs, registry, provider_state).await?;
-        Self::from_runtime_specs(resources, mentions, specs)
+            runtime_specs_from_provider_state(provider_configs, registry, provider_state).await;
+        Self::from_runtime_specs(resources, mentions, specs, fallback_registry)
     }
 
     fn from_runtime_specs(
         resources: ResourceContext,
         mentions: Vec<MentionItem>,
         specs: Vec<RuntimeBuildSpec>,
+        fallback_registry: ToolRegistry,
     ) -> anyhow::Result<Self> {
-        let initial = specs
+        let Some(initial) = specs
             .iter()
             .find(|spec| spec.is_default)
             .or_else(|| specs.first())
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!(t!("AgentUi.no_model_config").to_string()))?;
-        let runtime = initial.build()?;
+        else {
+            // 没有已启用 provider 时仍返回完整聊天配置：ACP 只看
+            // `acp_agents`，会话壳 / 历史 / 输入框也不依赖本地模型。本地真正
+            // 发消息时才由占位 runtime 明确报「先配置供应商」。
+            let runtime = build_unconfigured_runtime(fallback_registry)?;
+            let mut config = Self::new(runtime, resources, mentions);
+            config.model_options.clear();
+            config.selected_model_id = None;
+            config.runtime_factory = None;
+            return Ok(config);
+        };
+        let initial_effort = initial.option.reasoning_effort_default;
+        let runtime = initial.build(initial_effort)?;
         let selected_model_id = selected_provider_model_id(&specs);
         let model_options = specs.iter().map(|spec| spec.option.clone()).collect();
         let spec_map: Arc<HashMap<String, RuntimeBuildSpec>> = Arc::new(
@@ -1233,11 +1524,11 @@ impl AgentChatViewConfig {
                 .map(|spec| (spec.option.id.to_string(), spec))
                 .collect(),
         );
-        let runtime_factory: AgentRuntimeFactory = Arc::new(move |option| {
+        let runtime_factory: AgentRuntimeFactory = Arc::new(move |option, reasoning_effort| {
             let spec = spec_map
                 .get(option.id.as_ref())
                 .ok_or_else(|| anyhow::anyhow!("unknown agent model option: {}", option.id))?;
-            spec.build()
+            spec.build(reasoning_effort)
         });
 
         Ok(Self::new(runtime, resources, mentions).with_models(
@@ -1260,13 +1551,14 @@ struct RuntimeBuildSpec {
 }
 
 impl RuntimeBuildSpec {
-    fn build(&self) -> anyhow::Result<Arc<Runtime>> {
+    fn build(&self, reasoning_effort: Option<ReasoningEffort>) -> anyhow::Result<Arc<Runtime>> {
         build_runtime_from_llm_provider(
             self.provider.clone(),
             self.model.clone(),
             self.registry.clone(),
             self.temperature,
             self.max_tokens,
+            reasoning_effort,
         )
     }
 }
@@ -1350,6 +1642,13 @@ pub struct AgentChatView {
     sessions: Vec<SessionSummary>,
     /// 会话 id → 归属工作区。创建/载入时定格，落盘时随快照写出。
     session_roots: HashMap<String, String>,
+    /// 会话 id → 首次落盘时的 SSH 主机归属。
+    ///
+    /// 键存在表示这是新建或已明确登记归属的会话；`None` 表示新会话暂时没有
+    /// 唯一主机，可在首次落盘时补定。旧快照没有 host 时不登记键，避免误挂当前主机。
+    session_hosts: HashMap<String, Option<SessionHost>>,
+    /// 新会话首次真正落盘后，主机（包括「无明确主机」）都不再变化。
+    finalized_session_hosts: HashSet<String>,
     /// 尚未完全由持久化历史覆盖的实时会话摘要（当前会话和后台运行会话）。
     live_sessions: Vec<SessionSummary>,
     /// 非当前会话的实时转录，切换回来时可继续看到流式进度。
@@ -1461,17 +1760,13 @@ pub struct AgentChatView {
     drafted_sessions: HashSet<String>,
     /// 排队中的草稿防抖保存；再输入一次会把它顶掉重排（旧任务随 drop 取消）。
     draft_save_task: Option<Task<()>>,
-    /// 业务资源那一批 `@` 提及项（连接、SSH 主机…）。
-    ///
-    /// 工作区文件是**后到**的（目录遍历在后台跑），所以这一批要留一份：
-    /// 换根重新收集时要跟文件那份重新合并，而不是把业务资源丢在路上。
-    resource_mentions: Vec<MentionItem>,
-    /// 后台的工作区文件遍历任务；换根会把它顶掉（旧任务随 drop 取消）。
-    workspace_mentions_task: Option<Task<()>>,
     /// 侧边栏是否显示「已归档」会话(否则显示活跃会话)。
     show_archived: bool,
     /// 侧边栏视图(窄面板)模式:头部走新建对话 / 历史记录紧凑布局,不常驻会话列表。
     sidebar_mode: bool,
+    /// 宿主注入的起手态推广位；只在起手态、且全宽面板里出现。
+    empty_state_promo: Option<crate::empty_state::EmptyStatePromo>,
+    empty_model_guide: Option<ComposerModelGuide>,
     /// 侧边栏视图是否显示内部头部。
     show_sidebar_header: bool,
     /// 侧边栏视图是否显示宿主 frame 控制入口。
@@ -1559,6 +1854,8 @@ pub struct AgentChatView {
     acp_public_mcp_approval_provider: Option<AcpPublicMcpApprovalProvider>,
     scroll_handle: ScrollHandle,
     auto_scroll: AutoScrollState,
+    /// 当前会话事件帧待同步的附属 UI；转录本身已逐事件归约。
+    current_session_event_ui_pending: bool,
     /// 当前工具执行模式。由 AI Chat 设置恢复，并用于后续提交。
     tool_execution_mode: ToolExecutionMode,
     /// 本轮的任务类型（问答 / 常规 / 计划）。与工具策略合成一个下拉。
@@ -1568,6 +1865,8 @@ pub struct AgentChatView {
     model_options: Vec<ComposerModelOption>,
     tool_options: Vec<ComposerMenuOption>,
     runtime_factory: Option<AgentRuntimeFactory>,
+    /// 聊天里手动切换过的思考级别：`None` 跟随模型默认，`Some(None)` 表示强制「自动」。
+    reasoning_effort_override: Option<Option<ReasoningEffort>>,
     is_running: bool,
     /// 当前系统提示词追加指令。
     ///
@@ -1677,6 +1976,8 @@ impl AgentChatView {
         let workspace_root = config.workspace_root.unwrap_or_else(|| {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
         });
+        let empty_state_promo = config.empty_state_promo;
+        let empty_model_guide = config.empty_model_guide.clone();
         let resources = config.resources;
         let available_resources = config.available_resources;
         let base_mentions = config.mentions;
@@ -1725,7 +2026,7 @@ impl AgentChatView {
         let tool_options = default_execution_mode_options();
 
         let skills = AgentSkillState::load_for_workspace(&workspace_root);
-        let init_ctx = build_composer_context(
+        let mut init_ctx = build_composer_context(
             &resources,
             ExecutionSelection::new(task_kind, tool_execution_mode),
             selected_model.as_ref(),
@@ -1742,6 +2043,7 @@ impl AgentChatView {
             // 构造时还没有任何模型采样,计量自然为空;之后的 sync_composer 会带上。
             None,
         );
+        init_ctx.model_guide = empty_model_guide.clone();
         let target_options: Vec<ComposerTarget> = resources
             .resources
             .iter()
@@ -1811,11 +2113,15 @@ impl AgentChatView {
         transcript.set_resource_context(&resources);
 
         // 活跃列表立即展示当前实时会话；持久化历史和后台任务随后统一合并。
-        let live_sessions = vec![SessionSummary::new(
-            current_session.clone(),
-            current_agent_task_title(),
-            now_secs(),
-        )];
+        let initial_host = SessionHost::from_resources(&resources);
+        let live_sessions = vec![
+            SessionSummary::new(
+                current_session.clone(),
+                current_agent_task_title(),
+                now_secs(),
+            )
+            .with_host(initial_host.clone()),
+        ];
         let running_sessions = HashSet::new();
         let sessions = merge_live_session_summaries(
             persistence::list_summaries(cx),
@@ -1832,8 +2138,10 @@ impl AgentChatView {
             current_session.clone(),
             workspace_root.to_string_lossy().into_owned(),
         )]);
+        // 实时列表先显示当前主机，但空白会话直到首次落盘才定格归属。
+        let initial_session_hosts = HashMap::from([(current_session.clone(), None)]);
 
-        let mut new_view = Self {
+        let new_view = Self {
             runtime,
             session_id,
             resources,
@@ -1889,10 +2197,10 @@ impl AgentChatView {
             // 启动时从库里取一次：上次没发出去的草稿要在列表上标出来。
             drafted_sessions: persistence::drafted_session_uids(cx),
             draft_save_task: None,
-            resource_mentions: base_mentions.clone(),
-            workspace_mentions_task: None,
             show_archived: false,
             sidebar_mode,
+            empty_state_promo,
+            empty_model_guide,
             show_sidebar_header,
             show_sidebar_frame_controls,
             sidebar_frame_placement,
@@ -1930,14 +2238,18 @@ impl AgentChatView {
             acp_public_mcp_approval_provider: None,
             scroll_handle: ScrollHandle::new(),
             auto_scroll: AutoScrollState::default(),
+            current_session_event_ui_pending: false,
             tool_execution_mode,
             task_kind,
             selected_model,
             model_options,
             tool_options,
             runtime_factory,
+            reasoning_effort_override: None,
             is_running: false,
             session_roots: initial_session_roots,
+            session_hosts: initial_session_hosts,
+            finalized_session_hosts: HashSet::new(),
             system_instruction: seed_system_instruction,
             system_instruction_from_settings,
             theme,
@@ -1952,8 +2264,6 @@ impl AgentChatView {
         if new_view.system_instruction.is_some() {
             new_view.apply_system_instruction_to_current_session();
         }
-        // `@` 里的工作区文件：起手收集一次（后台跑，见方法说明）。
-        new_view.refresh_workspace_mentions(cx);
         new_view
     }
 
@@ -2357,19 +2667,15 @@ impl AgentChatView {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
             loop {
                 // 先收事件，再把「丢过事件」这件事补掉。
                 // 顺序不能反：本批里可能就带着某个会话的终态，先落地它，
                 // 重同步就少一次误判。
-                let batch = match rx.recv().await {
-                    Ok(event) => {
-                        collect_ready_runtime_events(&mut rx, event, session_filter.as_ref())
-                    }
-                    Err(RecvError::Lagged(skipped)) => RuntimeEventBatch {
-                        events: Vec::new(),
-                        skipped,
-                    },
-                    Err(RecvError::Closed) => break,
+                let Some(batch) =
+                    receive_runtime_frame(&executor, &mut rx, session_filter.as_ref()).await
+                else {
+                    break;
                 };
                 if !batch.events.is_empty()
                     && this
@@ -2404,6 +2710,7 @@ impl AgentChatView {
         for transcript in self.session_transcripts.values_mut() {
             transcript.flush_deferred_budget();
         }
+        self.flush_current_session_event_ui(cx);
     }
 
     /// 事件流被广播通道挤掉之后的补救。
@@ -2433,6 +2740,11 @@ impl AgentChatView {
         let stale: Vec<String> = self
             .running_sessions
             .iter()
+            // ACP 的「驱动侧是否空闲」只回答连接**当前**协议会话：后台会话的轮次
+            // 映射不到它身上，拿它去判会把别人的状态清掉、把地址写错。
+            .filter(|session_uid| {
+                self.backend != Backend::Acp || session_uid.as_str() == self.current_session
+            })
             .filter(|session_uid| self.driver_reports_idle(session_uid))
             .cloned()
             .collect();
@@ -2463,7 +2775,7 @@ impl AgentChatView {
             // 用户排在下一条的消息永远发不出去——两个都是静默的。
             match backend {
                 Backend::Local => {
-                    self.persist_session(&session_uid, cx);
+                    self.persist_session(&session_uid, true, cx);
                     self.start_next_pending(&session_uid, cx);
                 }
                 Backend::Acp if acp_terminal_allows_queue_advance(acp_phase.as_ref()) => {
@@ -2712,6 +3024,10 @@ impl AgentChatView {
                             .as_deref()
                             .and_then(crate::command_palette::workspace_label)
                     }),
+                search_terms: session
+                    .host
+                    .as_ref()
+                    .map_or_else(Vec::new, |host| vec![host.name.clone(), host.id.clone()]),
             })
             .collect();
 
@@ -2901,6 +3217,11 @@ impl AgentChatView {
                     } else {
                         self.select_model(&id, &provider_id, &model, cx);
                     }
+                }
+            }
+            AgentInputEvent::SelectReasoningEffort { id } => {
+                if self.backend == Backend::Local {
+                    self.select_reasoning_effort(&id, cx);
                 }
             }
             AgentInputEvent::SelectExecutionMode { id } => self.select_execution_mode(&id, cx),
@@ -3162,6 +3483,7 @@ impl AgentChatView {
         let session_uid = self.current_session.clone();
         // 文字与附件已从输入框消费（AgentInput::submit 里清空 / take），草稿同步
         // 作废——否则切走再切回，已发送的半句话和图片会「复活」回输入框。
+        self.draft_save_task = None;
         if let Some(session) = self
             .runtime
             .session(&SessionId::from_string(session_uid.clone()))
@@ -3169,6 +3491,10 @@ impl AgentChatView {
             session.set_draft(None);
         }
         self.session_draft_attachments.remove(&session_uid);
+        persistence::clear_composer_draft(cx, &session_uid);
+        self.drafted_sessions.remove(&session_uid);
+        // 草稿状态也驱动外挂会话侧栏；发送后立即灭掉蓝点，不必等下一次防抖保存。
+        cx.notify();
         let submission = PendingSubmission {
             text,
             mentions,
@@ -3444,6 +3770,11 @@ impl AgentChatView {
             }
             return disposition;
         }
+        // 连接的协议会话可能已经切到另一条会话上（后台轮次还在飞、用户刚切回来）：
+        // 此刻 `try_prompt` 会把内容发进别人的会话。等重开把指针搬回来再发。
+        if !self.acp_session_points_at(session_uid, cx) {
+            return SubmissionStart::RetryLater;
+        }
         let event_session_id = self
             .acp
             .as_ref()
@@ -3506,12 +3837,49 @@ impl AgentChatView {
         SubmissionStart::Started
     }
 
+    /// 连接此刻的协议会话是不是就是这条内置会话指向的那一条。
+    ///
+    /// 一条内置会话 = 一条协议会话之后，连接上只会有一个「当前」协议会话；切会话、
+    /// 开新对话都会把它搬走。搬走期间这条会话自己排队的提交不能直接发。
+    ///
+    /// 没记过地址（刚接上、还没建会话）时不阻挡：那种情况由握手/`session/new`
+    /// 去定地址。
+    fn acp_session_points_at(&self, session_uid: &str, cx: &mut Context<Self>) -> bool {
+        let (Some(acp), Some(agent_id)) = (self.acp.as_ref(), self.current_acp_id.as_ref()) else {
+            return false;
+        };
+        let runtime_reference = self
+            .runtime
+            .session(&SessionId::from_string(session_uid.to_string()))
+            .and_then(|session| session.acp_ref());
+        let remembered = match runtime_reference {
+            Some(reference) => Some(reference.session_id),
+            None => AppSettings::current(cx)
+                .ai_chat
+                .remembered_acp_session(session_uid, agent_id)
+                .map(str::to_string),
+        };
+        let Some(expected) = remembered else {
+            return true;
+        };
+        let current = acp.protocol_session_id();
+        current.is_empty() || current == expected
+    }
+
     fn start_local_submission(
         &mut self,
         session_uid: &str,
         submission: &PendingSubmission,
         cx: &mut Context<Self>,
     ) -> SubmissionStart {
+        if self.model_options.is_empty() {
+            self.reject_submission_before_start(
+                session_uid,
+                t!("AgentUi.configure_model_before_send").to_string(),
+                cx,
+            );
+            return SubmissionStart::Rejected;
+        }
         let session_id = SessionId::from_string(session_uid.to_string());
         let Some(session) = self.runtime.session(&session_id) else {
             self.reject_submission_before_start(
@@ -3974,6 +4342,7 @@ impl AgentChatView {
     #[cfg(test)]
     fn apply_runtime_event(&mut self, event: RuntimeEvent, cx: &mut Context<Self>) {
         self.apply_runtime_event_inner(event, false, cx);
+        self.flush_current_session_event_ui(cx);
     }
 
     fn apply_runtime_event_with_deferred_budget(
@@ -4179,10 +4548,7 @@ impl AgentChatView {
             return;
         }
         if is_current_session {
-            self.sync_composer(cx);
-            // 跟随当前会话的流式输出 / 新卡片自动滚到底；
-            // 用户正在上翻读历史时不抢滚动位置。
-            self.follow_streaming_scroll();
+            self.refresh_current_session_after_event();
         }
         if backend == Backend::Acp
             && is_real_terminal
@@ -4192,12 +4558,15 @@ impl AgentChatView {
         }
         // 本地轮次暂停等待用户输入时也要保存已产生的历史；ACP 会话由外部 agent 管理。
         if backend == Backend::Local && (clears_running || is_need_user_input) {
-            self.persist_session(&session_uid, cx);
+            self.persist_session(&session_uid, true, cx);
             self.reload_sessions(cx);
         }
         // ACP 会话的历史仍然归外部 agent，但侧栏得留着这一行，而且每轮结束
         // 都算一次「有过动静」，不然这段对话会永远沉在列表底部。
-        if backend == Backend::Acp && is_real_terminal {
+        //
+        // 只对**当前**会话落盘：`persist_acp_session` 记的是连接当前的协议会话，
+        // 后台轮次结束时指针可能已经指向新会话，拿它去写旧 uid 会把地址写错。
+        if backend == Backend::Acp && is_real_terminal && is_current_session {
             self.persist_acp_session(&session_uid, true, cx);
         }
         if advances_queue {
@@ -4205,7 +4574,12 @@ impl AgentChatView {
                 Backend::Local => {
                     self.start_next_pending(&session_uid, cx);
                 }
-                Backend::Acp => self.advance_acp_pending_after_terminal(&session_uid, cx),
+                // 排队提交属于连接当前的协议会话：后台会话的终态不推进队列，
+                // 否则会把它的排队发进当前会话。
+                Backend::Acp if is_current_session => {
+                    self.advance_acp_pending_after_terminal(&session_uid, cx)
+                }
+                Backend::Acp => {}
             }
         }
         cx.notify();
@@ -4701,6 +5075,11 @@ impl AgentChatView {
         self.scroll_handle.scroll_to_bottom();
     }
 
+    /// 把焦点交还当前后端的实际输入框，而不是只聚焦聊天面板外壳。
+    pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut App) {
+        self.composer().focus_input(window, cx);
+    }
+
     pub fn on_sidebar_shown(&mut self, cx: &mut Context<Self>) {
         if !self.sidebar_mode {
             return;
@@ -4862,7 +5241,12 @@ impl AgentChatView {
         }
     }
 
-    fn set_session_running(&mut self, session_uid: &str, running: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_session_running(
+        &mut self,
+        session_uid: &str,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
         if running {
             self.running_sessions.insert(session_uid.to_string());
         } else {
@@ -4922,6 +5306,25 @@ impl AgentChatView {
         self.session_transcripts.get_mut(session_uid)
     }
 
+    /// 把当前会话附属 UI 的刷新合并到一次事件帧；直接注入单事件的测试也走这里。
+    ///
+    /// 不记录精确 token / 工具开始时间：这里优化的是 composer 同步、滚动和通知
+    /// 这些 UI 侧重复工作，不能把它冒充端到端模型延迟。
+    fn refresh_current_session_after_event(&mut self) {
+        self.current_session_event_ui_pending = true;
+    }
+
+    fn flush_current_session_event_ui(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.current_session_event_ui_pending) {
+            return;
+        }
+        self.sync_composer(cx);
+        // 跟随当前会话的流式输出 / 新卡片自动滚到底；
+        // 用户正在上翻读历史时不抢滚动位置。
+        self.follow_streaming_scroll();
+        cx.notify();
+    }
+
     /// 重建并把展示上下文推给输入框。
     fn sync_composer(&mut self, cx: &mut Context<Self>) {
         self.refresh_execution_mode_options();
@@ -4946,7 +5349,15 @@ impl AgentChatView {
             self.skills.items(),
             self.local_context_tokens(),
         );
+        ctx.reasoning_effort_label = match (self.backend, self.selected_model.as_ref()) {
+            // 思考级别是内置 agent 的请求参数；ACP agent 自报推理能力，不摆这颗 chip。
+            (Backend::Local, Some(model)) if self.runtime_factory.is_some() => {
+                Some(effort_label(self.effective_reasoning_effort(model)))
+            }
+            _ => None,
+        };
         apply_composer_snapshot(&mut ctx, self.composer_snapshot(cx));
+        ctx.model_guide = self.empty_model_guide.clone();
         // `/` 命令只有 ACP agent 声明得出来：与提问面板一样，只喂 ACP 那份。
         let commands = self.composer_slash_commands();
         self.acp_input
@@ -5010,8 +5421,6 @@ impl AgentChatView {
         self.workspace_root = root.clone();
         // 项目级 skills 跟随工作区；选择集合只保留仍然存在的路径。
         self.skills.reload_for_workspace(&root);
-        // `@` 里的文件也要换：引用的是**当前**工作区里的东西。
-        self.refresh_workspace_mentions(cx);
         self.sync_session_skills();
         // 换工作区会丢弃旧连接；连接前的模型选择也不再适用于新 agent 会话。
         self.pending_acp_model = None;
@@ -5372,51 +5781,17 @@ impl AgentChatView {
         };
         let opt = opt.clone();
         let previous_session = self.session_id.clone();
+        let reasoning_effort = self.effective_reasoning_effort(&opt);
         let mut binding = RuntimeBinding {
             runtime: self.runtime.clone(),
             session_id: self.session_id.clone(),
             selected_model: self.selected_model.clone(),
             runtime_factory: self.runtime_factory.clone(),
         };
-        match binding.switch_model(&opt, &self.resources) {
+        match binding.switch_model(&opt, reasoning_effort, &self.resources) {
             Ok(true) => {
-                // session id 与切换前一致 ⇒ 历史已随会话搬进新 Runtime：这仍是
-                // 同一个会话，转录、侧栏摘要、会话缓存都不能重置，只换了模型。
-                let carried_session = binding.session_id == previous_session;
-                // Runtime 与新会话已成功构造；提交切换前先保存旧会话。
-                self.persist_current(cx);
-                self.runtime = binding.runtime;
-                self.session_id = binding.session_id;
-                if self.system_instruction_from_settings {
-                    self.system_instruction = AppSettings::current(cx)
-                        .ai_chat
-                        .effective_custom_system_prompt();
-                }
-                self.apply_system_instruction_to_current_session();
-                self.sync_session_skills();
-                self.sync_session_resources();
-                self.selected_model = binding.selected_model;
-                self.current_session = self.session_id.to_string();
-                self.pending_submissions = PendingSubmissions::default();
-                self.acp_turn_owners.clear();
-                if !carried_session {
-                    // 没有可延续的会话（当前会话已不在 Runtime 中），只能按新会话
-                    // 处理：清转录与缓存，并在侧栏用「provider / model」占位。
-                    self.clear_cached_session_transcripts();
-                    self.live_sessions.clear();
-                    self.ignored_local_turns.clear();
-                    self.closed_sessions.clear();
-                    self.upsert_live_summary(
-                        self.current_session.clone(),
-                        format!("{} / {}", opt.provider_label, opt.model),
-                        now_secs(),
-                    );
-                    self.transcript.clear();
-                    self.transcript.set_resource_context(&self.resources);
-                }
-                self._event_task = Self::spawn_event_pump(self.runtime.subscribe(), None, cx);
-                self.reload_sessions(cx);
-                self.sync_pending_preview(cx);
+                let placeholder = format!("{} / {}", opt.provider_label, opt.model);
+                self.adopt_runtime_binding(binding, &previous_session, placeholder, cx);
             }
             Ok(false)
                 if self
@@ -5439,6 +5814,115 @@ impl AgentChatView {
         }
         self.sync_composer(cx);
         cx.notify();
+    }
+
+    /// 当前生效的思考级别：聊天里手动切换过的优先，否则跟随模型的 provider 默认。
+    fn effective_reasoning_effort(&self, option: &ComposerModelOption) -> Option<ReasoningEffort> {
+        self.reasoning_effort_override
+            .unwrap_or(option.reasoning_effort_default)
+    }
+
+    /// 切换思考级别：与切模型一样换 Runtime，但保留当前会话的历史。
+    fn select_reasoning_effort(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.running_sessions.is_empty() || !self.pending_submissions.is_empty() {
+            return;
+        }
+        let Some(choice) = parse_effort_id(id) else {
+            return;
+        };
+        let Some(option) = self.selected_model.clone() else {
+            return;
+        };
+        let previous_override = self.reasoning_effort_override;
+        let current = self.effective_reasoning_effort(&option);
+        if current == choice {
+            // 已经是这个档位：只把选择记下来，不必重建 Runtime。
+            self.reasoning_effort_override = Some(choice);
+            self.sync_composer(cx);
+            cx.notify();
+            return;
+        }
+        self.reasoning_effort_override = Some(choice);
+        let reasoning_effort = self.effective_reasoning_effort(&option);
+        let previous_session = self.session_id.clone();
+        let mut binding = RuntimeBinding {
+            runtime: self.runtime.clone(),
+            session_id: self.session_id.clone(),
+            selected_model: self.selected_model.clone(),
+            runtime_factory: self.runtime_factory.clone(),
+        };
+        match binding.switch_model(&option, reasoning_effort, &self.resources) {
+            Ok(true) => {
+                let placeholder = format!("{} / {}", option.provider_label, option.model);
+                self.adopt_runtime_binding(binding, &previous_session, placeholder, cx);
+            }
+            Ok(false) => {
+                // 没有可用的 Runtime 工厂：档位切换无从生效，撤回到原选择。
+                self.reasoning_effort_override = previous_override;
+            }
+            Err(error) => {
+                self.reasoning_effort_override = previous_override;
+                self.transcript.push_system(
+                    t!(
+                        "AgentUi.reasoning_effort_switch_failed",
+                        error = error.to_string()
+                    )
+                    .to_string(),
+                );
+                self.request_scroll_to_bottom();
+            }
+        }
+        self.sync_composer(cx);
+        cx.notify();
+    }
+
+    /// 采纳一次成功的 Runtime 切换：保留（或重置）会话状态，并把新 Runtime 的事件泵接上。
+    fn adopt_runtime_binding(
+        &mut self,
+        binding: RuntimeBinding,
+        previous_session: &SessionId,
+        placeholder_label: String,
+        cx: &mut Context<Self>,
+    ) {
+        // session id 与切换前一致 ⇒ 历史已随会话搬进新 Runtime：这仍是
+        // 同一个会话，转录、侧栏摘要、会话缓存都不能重置，只换了模型。
+        let carried_session = binding.session_id == *previous_session;
+        let RuntimeBinding {
+            runtime,
+            session_id,
+            selected_model,
+            ..
+        } = binding;
+        // Runtime 与新会话已成功构造；提交切换前先保存旧会话（换模型不是活跃）。
+        self.persist_current(false, cx);
+        self.runtime = runtime;
+        self.session_id = session_id;
+        if self.system_instruction_from_settings {
+            self.system_instruction = AppSettings::current(cx)
+                .ai_chat
+                .effective_custom_system_prompt();
+        }
+        self.apply_system_instruction_to_current_session();
+        self.sync_session_skills();
+        self.sync_session_resources();
+        self.selected_model = selected_model;
+        self.current_session = self.session_id.to_string();
+        self.pending_submissions = PendingSubmissions::default();
+        self.acp_turn_owners.clear();
+        if !carried_session {
+            // 没有可延续的会话（当前会话已不在 Runtime 中），只能按新会话
+            // 处理：清转录与缓存，并在侧栏用「provider / model」占位。
+            self.clear_cached_session_transcripts();
+            self.live_sessions.clear();
+            self.ignored_local_turns.clear();
+            self.closed_sessions.clear();
+            self.upsert_live_summary(self.current_session.clone(), placeholder_label, now_secs());
+            self.transcript.clear();
+            self.transcript.set_resource_context(&self.resources);
+        }
+        self._event_task = Self::spawn_event_pump(self.runtime.subscribe(), None, cx);
+        self.reload_sessions(cx);
+        self.sync_pending_preview(cx);
     }
 
     fn select_acp_model(
@@ -5612,110 +6096,11 @@ impl AgentChatView {
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
         self.history_popover_open = false;
-        // ACP 后端:会话由外部 agent 管理,这里仅做视觉重置(清空转录)。
+        // ACP 后端：会话由外部 agent 管理。这里必须开一条**新**内置会话，
+        // 不能复用当前 uid 再换指针——那样记忆表一 `insert` 就把上一段对话的
+        // 地址顶掉了，列表、快照、切回全都找不回来（详见 `new_acp_conversation`）。
         if self.backend == Backend::Acp {
-            // 正在跑的轮次不取消：转入后台继续跑，输出继续落进这个会话的转录缓存。
-            // 用户点「新建对话」意图是开新话题，不是杀掉正在生成的回答。
-            for owner in self.acp_turn_owners.iter_mut() {
-                if owner.session_uid == self.current_session {
-                    owner.backgrounded = true;
-                }
-            }
-            let session_uid = self.current_session.clone();
-            let Some(agent_id) = self.current_acp_id.clone() else {
-                self.transcript.clear();
-                self.transcript
-                    .push_system(t!("AgentUi.acp_not_connected").to_string());
-                cx.notify();
-                return;
-            };
-            let transition_phase = self.acp_session_transition_phase(&session_uid);
-            if transition_phase == Some(AcpSessionTransitionPhase::Creating) {
-                return;
-            }
-            let retrying_failed_transition =
-                transition_phase == Some(AcpSessionTransitionPhase::Failed);
-            let Some(mut acp) = self.acp.take() else {
-                self.transcript.clear();
-                self.transcript
-                    .push_system(t!("AgentUi.acp_not_connected").to_string());
-                cx.notify();
-                return;
-            };
-            if !retrying_failed_transition {
-                self.pending_submissions.clear_session(&session_uid);
-            }
-            // 屏上转录交给缓存：后台轮次的后续输出靠它接住，不能随 visual reset 丢掉。
-            // 来源记成 agent 那侧：同一条 uid 接下来是**新**协议会话的内容，这份旧转录
-            // 不能被当成「本地历史」摆出来（见 `acp_cached_transcripts`）。
-            let mut stashed = AgentTranscript::new();
-            stashed.set_resource_context(&self.resources);
-            let transcript = std::mem::replace(&mut self.transcript, stashed);
-            self.cache_agent_session_transcript(session_uid.clone(), transcript);
-            self.set_session_running(&session_uid, false, cx);
-            self.set_composers_running(false, cx);
-            self.trim_session_transcripts();
-            self.sync_pending_preview(cx);
-            let operation =
-                self.begin_acp_session_transition(agent_id.clone(), session_uid.clone());
-            self.transcript.clear();
-            self.transcript
-                .push_system(t!("AgentUi.creating_acp_session").to_string());
-            self.set_composers_running(true, cx);
-            self.sync_pending_preview(cx);
-            self.request_scroll_to_bottom();
-            cx.notify();
-            let workspace_root = self.workspace_root.clone();
-            cx.spawn(async move |this, cx| {
-                let result = acp.create_session(workspace_root).await;
-                let _ = this.update(cx, |this, cx| {
-                    if !this.is_current_acp_session_transition(operation, &agent_id, &session_uid) {
-                        return;
-                    }
-                    this.set_composers_running(false, cx);
-                    this.acp = Some(acp);
-                    this.transcript.clear();
-                    let protocol_session_id =
-                        this.acp.as_ref().map(|acp| acp.protocol_session_id());
-                    match result {
-                        Ok(_) => {
-                            this.clear_acp_session_transition(operation);
-                            // 新建出来的会话也是这个内置会话「当前指向」的那条，
-                            // 下次重连要回到它，而不是再开一条空的。
-                            if let Some(protocol_session_id) = protocol_session_id.as_deref() {
-                                this.remember_acp_protocol_session(
-                                    &session_uid,
-                                    &agent_id,
-                                    protocol_session_id,
-                                    cx,
-                                );
-                            }
-                            // 刚建好的会话要立刻出现在会话列表里：以前只有手动点刷新
-                            // 或重连才会拉列表，用户会以为压根没建成。
-                            this.reload_acp_sessions(cx);
-                            // 后台轮次还在飞时不推进队列：`start_next_pending` 先看
-                            // running_sessions，还在跑就直接 Blocked；终态后
-                            // `advance_acp_pending_after_terminal` 会补发。
-                            this.start_next_pending(&session_uid, cx);
-                        }
-                        Err(err) => {
-                            this.mark_acp_session_transition_failed(
-                                operation,
-                                &agent_id,
-                                &session_uid,
-                            );
-                            this.transcript.push_system(
-                                t!("AgentUi.create_acp_session_failed", error = err).to_string(),
-                            );
-                        }
-                    }
-                    this.request_scroll_to_bottom();
-                    this.sync_pending_preview(cx);
-                    this.sync_composer(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.new_acp_conversation(cx);
             return;
         }
         // 已经站在**当前工作区的一张白纸**上：「新建会话」不该再 produce 第二张
@@ -5752,7 +6137,7 @@ impl AgentChatView {
         // 新建前先保存当前会话,避免内容丢失。
         // 草稿同理：先捕获再落盘，半句话跟着旧会话走。
         self.capture_session_draft(cx);
-        self.persist_current(cx);
+        self.persist_current(false, cx);
         self.show_archived = false;
         self.start_fresh_session(cx);
         self.reload_sessions(cx);
@@ -5830,6 +6215,7 @@ impl AgentChatView {
             self.session_id.to_string(),
             self.workspace_root.to_string_lossy().into_owned(),
         );
+        self.session_hosts.insert(self.session_id.to_string(), None);
         if self.system_instruction_from_settings {
             // 新会话跟随设置的最新值（含清空）；外部显式指令保持不变。
             self.system_instruction = AppSettings::current(cx)
@@ -5924,12 +6310,15 @@ impl AgentChatView {
     }
 
     /// 把当前会话快照写入持久化存储,并刷新其侧边栏摘要(空会话不落库)。
-    fn persist_current(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// `mark_active` 语义见 [`persistence::save_session_with_context`]：被动落盘
+    /// （切会话 / 存草稿 / 换 runtime 前的兜底保存）传 `false`，不许动侧栏时间。
+    fn persist_current(&mut self, mark_active: bool, cx: &mut Context<Self>) {
         let uid = self.current_session.clone();
-        self.persist_session(&uid, cx);
+        self.persist_session(&uid, mark_active, cx);
     }
 
-    fn persist_session(&mut self, uid: &str, cx: &mut Context<Self>) {
+    fn persist_session(&mut self, uid: &str, mark_active: bool, cx: &mut Context<Self>) {
         if self.closed_sessions.contains(uid) {
             return;
         }
@@ -5937,6 +6326,10 @@ impl AgentChatView {
         let Some(session) = self.runtime.session(&session_id) else {
             return;
         };
+        if session.history_snapshot().items().is_empty() {
+            self.record_local_usage_sample(uid, &session, cx);
+            return;
+        }
         // 归属定格：优先创建/载入时记录的工作区；缺失（旧数据在本次升级后
         // 首次落盘）才用当前工作区补。
         let workspace_root = self
@@ -5944,9 +6337,22 @@ impl AgentChatView {
             .get(uid)
             .cloned()
             .unwrap_or_else(|| self.workspace_root.to_string_lossy().into_owned());
-        if let Some((title, updated_at)) =
-            persistence::save_session_with_workspace(cx, &session, Some(&workspace_root))
-        {
+        let host = self.session_hosts.get(uid).cloned().flatten().or_else(|| {
+            (self.session_hosts.contains_key(uid) && !self.finalized_session_hosts.contains(uid))
+                .then(|| SessionHost::from_resources(&self.resources))
+                .flatten()
+        });
+        if let Some((title, updated_at)) = persistence::save_session_with_context(
+            cx,
+            &session,
+            Some(&workspace_root),
+            host.clone(),
+            mark_active,
+        ) {
+            if self.session_hosts.contains_key(uid) {
+                self.session_hosts.insert(uid.to_string(), host);
+                self.finalized_session_hosts.insert(uid.to_string());
+            }
             self.upsert_live_summary(uid.to_string(), title, updated_at);
         }
         self.record_local_usage_sample(uid, &session, cx);
@@ -5977,12 +6383,31 @@ impl AgentChatView {
         persistence::record_usage_sample(cx, uid, used, window, model.as_deref());
     }
 
+    /// 新会话首次落盘时可补定唯一 SSH 主机；旧会话没有登记就不从当前资源推断。
+    pub(super) fn session_host_for_save(&mut self, uid: &str) -> Option<SessionHost> {
+        let registered = self.session_hosts.get(uid)?.clone();
+        if self.finalized_session_hosts.contains(uid) {
+            return registered;
+        }
+        let host = SessionHost::from_resources(&self.resources);
+        self.session_hosts.insert(uid.to_string(), host.clone());
+        self.finalized_session_hosts.insert(uid.to_string());
+        host
+    }
+
     fn upsert_live_summary(&mut self, uid: String, title: String, updated_at: i64) {
         self.live_sessions.retain(|summary| summary.id != uid);
         let workspace_root = self.session_roots.get(&uid).cloned();
+        let host = self.session_hosts.get(&uid).cloned().flatten().or_else(|| {
+            (self.session_hosts.contains_key(&uid) && !self.finalized_session_hosts.contains(&uid))
+                .then(|| SessionHost::from_resources(&self.resources))
+                .flatten()
+        });
         self.live_sessions.insert(
             0,
-            SessionSummary::new(uid, title, updated_at).with_workspace_root(workspace_root),
+            SessionSummary::new(uid, title, updated_at)
+                .with_workspace_root(workspace_root)
+                .with_host(host),
         );
     }
 
@@ -6506,7 +6931,7 @@ impl AgentChatView {
         // 草稿必须先于落盘捕获：persist_current 走 session.snapshot()，
         // 晚一步这次切换产生的草稿就不会进快照。
         self.capture_session_draft(cx);
-        self.persist_current(cx);
+        self.persist_current(false, cx);
         self.stash_current_transcript();
 
         let target_id = SessionId::from_string(uid.to_string());
@@ -6527,6 +6952,10 @@ impl AgentChatView {
             // 真正的定格留到它下次落盘（见 [`Self::persist_session`] 的兜底）。
             if let Some(root) = snapshot.workspace_root.clone() {
                 self.session_roots.insert(uid.to_string(), root);
+            }
+            if let Some(host) = snapshot.host.clone() {
+                self.session_hosts.insert(uid.to_string(), Some(host));
+                self.finalized_session_hosts.insert(uid.to_string());
             }
             let restored = self.runtime.restore_session(snapshot);
             restored.set_resources(self.resources.clone());
@@ -6768,6 +7197,8 @@ impl AgentChatView {
         self.input.update(cx, |input, cx| {
             input.set_target_options(target_options, cx);
         });
+        let mut ctx = ctx;
+        ctx.model_guide = self.empty_model_guide.clone();
         self.composer().set_context(ctx, cx);
     }
 
@@ -6882,13 +7313,15 @@ impl AgentChatView {
             self.skills.items(),
             self.local_context_tokens(),
         );
-        // 业务资源换了：留一份给工作区文件重新合并用（文件那份不用重扫，根没动）。
-        self.resource_mentions = mentions;
-        self.refresh_workspace_mentions(cx);
+        // `@` 只列连接资源；工作区文件走附件选择器，不混入连接补全。
+        self.input
+            .update(cx, |input, cx| input.set_mentions(mentions, cx));
         // 同 `sync_resource_targets`：目标选择器只喂 One agent 那份，上下文按后端送。
         self.input.update(cx, |input, cx| {
             input.set_target_options(target_options, cx);
         });
+        let mut ctx = ctx;
+        ctx.model_guide = self.empty_model_guide.clone();
         self.composer().set_context(ctx, cx);
         if self.sidebar_mode {
             self.request_scroll_to_bottom_until_layout_settles();
@@ -6896,28 +7329,6 @@ impl AgentChatView {
             self.request_scroll_to_bottom();
         }
         cx.notify();
-    }
-
-    /// 重新收集 `@` 里的工作区文件，并与业务资源合并推给输入框。
-    ///
-    /// 目录遍历放后台：工作区可能有几万个文件，把它压在首帧或换根那一帧里，
-    /// 用户会看到面板卡一下再出现。代价是补全菜单里文件**稍后**才出现——
-    /// 键入 `@` 花的几百毫秒通常足够遍历跑完。
-    pub(crate) fn refresh_workspace_mentions(&mut self, cx: &mut Context<Self>) {
-        let root = self.workspace_root.clone();
-        let base = self.resource_mentions.clone();
-        let input = self.input.clone();
-        self.workspace_mentions_task = Some(cx.spawn(async move |_this, cx| {
-            let files = cx
-                .background_executor()
-                .spawn(
-                    async move { crate::workspace_files::collect_workspace_files_default(&root) },
-                )
-                .await;
-            let mut all = base;
-            all.extend(files);
-            input.update(cx, |input, cx| input.set_mentions(all, cx));
-        }));
     }
 
     /// 注册代码块操作。
@@ -7292,6 +7703,14 @@ impl AgentChatView {
         self.sessions.clone()
     }
 
+    /// 该会话此刻是否有一轮在跑（侧栏据此显示「执行中」）。
+    ///
+    /// 工作台外壳的会话栏是宿主外挂渲染的，读不到视图私有字段，所以这里开一个
+    /// 只读出口；归档视图与内建侧栏用的是同一份 `running_sessions`。
+    pub fn is_session_running(&self, uid: &str) -> bool {
+        self.running_sessions.contains(uid)
+    }
+
     /// 当前会话标识。
     pub fn current_session_id(&self) -> &str {
         &self.current_session
@@ -7513,31 +7932,11 @@ impl AgentChatView {
             .flex_shrink_0()
             .child(search_button);
 
-        // 工作台模式：导航栏开关在 agent 切换器左侧，右侧标签组开关与搜索
-        // 同在 trailing；非工作台模式保持原样。
-        let (leading, trailing) = match &self.workbench_toggles {
+        // 工作台模式：会话导航栏的开关由宿主外壳的标签栏提供，聊天工具条里不再
+        // 重复放一个同图标按钮；右侧标签组开关与搜索同在 trailing。
+        let trailing = match &self.workbench_toggles {
             Some(toggles) => {
-                let nav_collapsed = (toggles.nav_collapsed)(cx);
-                let toggle_nav = toggles.toggle_nav.clone();
                 let toggle_right = toggles.toggle_right.clone();
-                let nav_toggle = IconButton::new(
-                    "workbench-toolbar-nav-toggle",
-                    if nav_collapsed {
-                        IconName::PanelLeftOpen
-                    } else {
-                        IconName::PanelLeftClose
-                    },
-                )
-                .role(IconButtonRole::Compact)
-                .tooltip(
-                    if nav_collapsed {
-                        t!("Workbench.expand_nav")
-                    } else {
-                        t!("Workbench.collapse_nav")
-                    }
-                    .to_string(),
-                )
-                .on_click(move |_, window, cx| (toggle_nav)(window, cx));
                 let right_open = (toggles.right_open)(cx);
                 let right_toggle = IconButton::new(
                     "workbench-toolbar-right-toggle",
@@ -7557,29 +7956,23 @@ impl AgentChatView {
                     .to_string(),
                 )
                 .on_click(move |_, window, cx| (toggle_right)(window, cx));
-                (
-                    Some(nav_toggle.into_any_element()),
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(search_entry)
-                        .child(right_toggle)
-                        .into_any_element(),
-                )
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(search_entry)
+                    .child(right_toggle)
+                    .into_any_element()
             }
-            None => (None, search_entry.into_any_element()),
+            None => search_entry.into_any_element(),
         };
 
-        let mut header = PanelHeader::new("agent-chat-toolbar")
+        let header = PanelHeader::new("agent-chat-toolbar")
             .variant(PanelHeaderVariant::Toolbar)
             .horizontal_padding(one_ui::theme_geometry().spacing.space_4)
             .background(theme.background)
             .border_color(theme.border)
             .title(self.render_agent_switcher(cx))
             .trailing(trailing);
-        if let Some(leading) = leading {
-            header = header.leading(leading);
-        }
         header.into_any_element()
     }
 
@@ -7924,6 +8317,7 @@ impl Render for AgentChatView {
                 list_layout,
                 self.sidebar_mode,
                 self.starter_flavor(),
+                self.empty_state_promo.as_ref(),
                 on_starter,
             ))
         } else {
@@ -8442,7 +8836,9 @@ fn build_context(
         subagent_items: Vec::new(),
         agent_options: Vec::new(),
         model: model.map(ComposerModelOption::to_composer_model),
+        model_guide: None,
         execution_mode_label: SharedString::from(selection.label()),
+        reasoning_effort_label: None,
         workspace: Default::default(),
         workspace_options: Vec::new(),
         branch_options: Vec::new(),
@@ -9088,34 +9484,60 @@ fn refreshed_model_selection(
 fn runtime_specs_from_provider_configs(
     provider_configs: Vec<ProviderConfig>,
     registry: ToolRegistry,
-) -> anyhow::Result<Vec<RuntimeBuildSpec>> {
+) -> Vec<RuntimeBuildSpec> {
     let mut specs = Vec::new();
     for config in provider_configs.into_iter().filter(|config| config.enabled) {
-        let provider: Arc<dyn LlmProvider> = Arc::new(LlmConnector::from_config(&config)?);
+        let provider: Arc<dyn LlmProvider> = match LlmConnector::from_config(&config) {
+            Ok(provider) => Arc::new(provider),
+            Err(error) => {
+                // 单个 provider 配置有误（例如云端供应商缺 API Key、API Base 非法）
+                // 不应让整个 AI 工作台构建失败：跳过它并保留其余可用模型，用户仍可
+                // 在设置页修正该供应商。
+                tracing::warn!(
+                    provider_id = config.id,
+                    provider_name = %config.name,
+                    %error,
+                    "Skip unusable LLM provider while building agent runtime specs"
+                );
+                continue;
+            }
+        };
         specs.extend(runtime_specs_for_provider_config(
             &config,
             provider,
             registry.clone(),
         ));
     }
-    Ok(specs)
+    specs
 }
 
 async fn runtime_specs_from_provider_state(
     provider_configs: Vec<ProviderConfig>,
     registry: ToolRegistry,
     provider_state: GlobalProviderState,
-) -> anyhow::Result<Vec<RuntimeBuildSpec>> {
+) -> Vec<RuntimeBuildSpec> {
     let mut specs = Vec::new();
     for config in provider_configs.into_iter().filter(|config| config.enabled) {
-        let provider = provider_state.manager().get_provider(&config).await?;
+        let provider = match provider_state.manager().get_provider(&config).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                // 同上：缓存构建失败的单个 provider 只跳过，不影响整块工作台。
+                tracing::warn!(
+                    provider_id = config.id,
+                    provider_name = %config.name,
+                    %error,
+                    "Skip unusable LLM provider while building agent runtime specs"
+                );
+                continue;
+            }
+        };
         specs.extend(runtime_specs_for_provider_config(
             &config,
             provider,
             registry.clone(),
         ));
     }
-    Ok(specs)
+    specs
 }
 
 fn runtime_specs_for_provider_config(
@@ -9132,6 +9554,7 @@ fn runtime_specs_for_provider_config(
                 provider_label(config),
                 model.clone(),
             )
+            .with_reasoning_effort_default(config.reasoning_effort)
             .with_hint(format!(
                 "{} · {}",
                 config.provider_type.display_name(),
@@ -9263,6 +9686,7 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reasoning_effort::effort_id;
     use one_core::llm::usage_history::AgentUsageSample;
 
     use crate::agent_cards::{
@@ -13342,6 +13766,10 @@ mod tests {
                 view.session_draft_attachments.contains_key(&first),
                 "前置：附件草稿已进入该会话的草稿位"
             );
+            assert!(
+                view.session_has_draft(&first),
+                "前置：侧栏已经显示这条会话的草稿标记"
+            );
             // 排队一个提交并标记运行中：submit 走入队路径，不触发模型调用。
             view.pending_submissions
                 .enqueue(&first, pending_submission("already queued"));
@@ -13357,6 +13785,14 @@ mod tests {
             assert!(
                 !view.session_draft_attachments.contains_key(&first),
                 "发送后该会话的附件草稿必须作废"
+            );
+            assert!(
+                !view.session_has_draft(&first),
+                "发送后侧栏的草稿蓝点必须立即消失"
+            );
+            assert!(
+                crate::persistence::load_composer_draft(cx, &first).is_none(),
+                "已发送内容不能继续留在草稿表里"
             );
             // 排队路径没有丢内容：图片跟着提交进了队列。
             assert_eq!(
@@ -13488,6 +13924,7 @@ mod tests {
                     system_instruction: None,
                     skills: agent_runtime::SkillContext::new(),
                     workspace_root: None,
+                    host: None,
                     draft: None,
                     context_tokens: None,
                     acp: None,
@@ -13547,6 +13984,61 @@ mod tests {
             view.new_session(cx);
             assert_eq!(blank, view.current_session, "应当复用被留在身后的白纸");
             assert_eq!(None, view.draft_session, "草稿被消费后要清掉");
+        });
+    }
+
+    #[gpui::test]
+    fn reused_blank_session_freezes_the_current_host_on_first_save(cx: &mut TestAppContext) {
+        use agent_runtime::{ResourceId, ResourceKind, ResourceRef};
+
+        init_test_ui(cx);
+        let resources = ResourceContext {
+            current: Some(ResourceId::new("ssh-a")),
+            resources: vec![ResourceRef::new(
+                ResourceId::new("ssh-a"),
+                ResourceKind::Ssh,
+                "主机 A",
+            )],
+        };
+        let config = AgentChatViewConfig::new(test_runtime("m"), resources, Vec::new());
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+
+        view.update_in(cx, |view, window, cx| {
+            let first = view.current_session.clone();
+            view.runtime
+                .session(&SessionId::from_string(first.clone()))
+                .expect("first session is live")
+                .record_user_input("已有会话");
+
+            view.new_session(cx);
+            let blank = view.current_session.clone();
+            view.apply_pending_input_draft(window, cx);
+            view.switch_session(&first, cx);
+            assert_eq!(Some(blank.clone()), view.draft_session);
+
+            view.resources = ResourceContext {
+                current: Some(ResourceId::new("ssh-b")),
+                resources: vec![ResourceRef::new(
+                    ResourceId::new("ssh-b"),
+                    ResourceKind::Ssh,
+                    "主机 B",
+                )],
+            };
+            view.new_session(cx);
+            assert_eq!(blank, view.current_session);
+            view.runtime
+                .session(&SessionId::from_string(blank.clone()))
+                .expect("reused session is live")
+                .record_user_input("在主机 B 上的首条消息");
+
+            assert_eq!(
+                Some("ssh-b"),
+                view.session_host_for_save(&blank)
+                    .map(|host| host.id)
+                    .as_deref(),
+                "白纸在主机 B 下复用时，首条消息不能仍记到创建时的主机 A"
+            );
         });
     }
 
@@ -13728,6 +14220,7 @@ mod tests {
             system_instruction: None,
             skills: agent_runtime::SkillContext::new(),
             workspace_root: None,
+            host: None,
             draft: None,
             context_tokens: None,
             acp: Some(agent_runtime::AcpSessionRef {
@@ -16541,7 +17034,7 @@ mod tests {
         let second = ComposerModelOption::new("ollama:qwen", "ollama", "Ollama", "qwen3:14b");
         let runtimes = Arc::new(std::sync::Mutex::new(Vec::<Arc<Runtime>>::new()));
         let factory_runtimes = runtimes.clone();
-        let factory: AgentRuntimeFactory = Arc::new(move |option| {
+        let factory: AgentRuntimeFactory = Arc::new(move |option, _reasoning_effort| {
             let runtime = test_runtime(option.model.as_ref());
             factory_runtimes.lock().unwrap().push(runtime.clone());
             Ok(runtime)
@@ -16570,6 +17063,111 @@ mod tests {
         );
     }
 
+    /// 切换思考级别和切模型一样换 Runtime：新档位传到工厂，会话历史跟着走。
+    #[gpui::test]
+    fn gpui_reasoning_effort_switch_rebuilds_runtime_and_keeps_session(cx: &mut TestAppContext) {
+        init_test_ui(cx);
+        let model = ComposerModelOption::new("openai:gpt-a", "openai", "OpenAI", "gpt-a")
+            .with_reasoning_effort_default(Some(ReasoningEffort::Low));
+        let efforts = Arc::new(std::sync::Mutex::new(Vec::<Option<ReasoningEffort>>::new()));
+        let captured = efforts.clone();
+        let factory: AgentRuntimeFactory = Arc::new(move |option, reasoning_effort| {
+            captured.lock().unwrap().push(reasoning_effort);
+            Ok(test_runtime(option.model.as_ref()))
+        });
+        let config =
+            AgentChatViewConfig::new(test_runtime("gpt-a"), ResourceContext::new(), vec![])
+                .with_models(vec![model.clone()], Some(model.id.clone()), factory);
+
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+        let original_session = view.read_with(cx, |view, _| view.session_id.clone());
+        view.update(cx, |view, cx| {
+            assert_eq!(
+                view.effective_reasoning_effort(&model),
+                Some(ReasoningEffort::Low),
+                "没手动切换时跟随 provider 默认"
+            );
+            view.runtime
+                .session(&view.session_id)
+                .expect("current session should exist")
+                .record_user_input("列出所有表");
+            view.transcript.push_system("已在屏幕上的内容");
+            view.select_reasoning_effort("high", cx);
+        });
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session_id, original_session);
+            assert_eq!(
+                view.effective_reasoning_effort(&model),
+                Some(ReasoningEffort::High)
+            );
+            assert!(
+                view.transcript
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "已在屏幕上的内容"),
+                "切思考级别不该清掉屏幕上的对话"
+            );
+        });
+        assert_eq!(
+            efforts.lock().unwrap().as_slice(),
+            &[Some(ReasoningEffort::High)],
+            "新档位必须传给 Runtime 工厂"
+        );
+    }
+
+    /// 选中的正是当前生效的档位时不重建 Runtime，只把选择记下来。
+    #[gpui::test]
+    fn gpui_reasoning_effort_same_level_skips_the_rebuild(cx: &mut TestAppContext) {
+        init_test_ui(cx);
+        let model = ComposerModelOption::new("openai:gpt-a", "openai", "OpenAI", "gpt-a")
+            .with_reasoning_effort_default(Some(ReasoningEffort::Low));
+        let efforts = Arc::new(std::sync::Mutex::new(Vec::<Option<ReasoningEffort>>::new()));
+        let captured = efforts.clone();
+        let factory: AgentRuntimeFactory = Arc::new(move |option, reasoning_effort| {
+            captured.lock().unwrap().push(reasoning_effort);
+            Ok(test_runtime(option.model.as_ref()))
+        });
+        let config =
+            AgentChatViewConfig::new(test_runtime("gpt-a"), ResourceContext::new(), vec![])
+                .with_models(vec![model.clone()], Some(model.id.clone()), factory);
+
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+        view.update(cx, |view, cx| view.select_reasoning_effort("low", cx));
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.reasoning_effort_override,
+                Some(Some(ReasoningEffort::Low))
+            );
+        });
+        assert!(
+            efforts.lock().unwrap().is_empty(),
+            "档位没变化就不该重建 Runtime"
+        );
+    }
+
+    #[test]
+    fn auto_reasoning_effort_clears_the_override() {
+        let model = ComposerModelOption::new("openai:gpt-a", "openai", "OpenAI", "gpt-a")
+            .with_reasoning_effort_default(Some(ReasoningEffort::Medium));
+        assert_eq!(effort_id(parse_effort_id("auto").unwrap()), "auto");
+        assert_eq!(
+            crate::reasoning_effort::parse_effort_id("auto"),
+            Some(None),
+            "「自动」应解析成不传该参数"
+        );
+        assert_eq!(effort_id(None), "auto");
+        assert_eq!(effort_id(Some(ReasoningEffort::Medium)), "medium");
+        // 默认值本身仍挂在模型选项上，override 清空后回到它。
+        assert_eq!(
+            model.reasoning_effort_default,
+            Some(ReasoningEffort::Medium)
+        );
+    }
+
     /// 切换模型只换模型，不换会话：同一个 session id、同一段转录，历史跟着走。
     #[gpui::test]
     fn gpui_model_switch_keeps_the_same_conversation(cx: &mut TestAppContext) {
@@ -16578,7 +17176,7 @@ mod tests {
         let second = ComposerModelOption::new("ollama:qwen", "ollama", "Ollama", "qwen3:14b");
         let runtimes = Arc::new(std::sync::Mutex::new(Vec::<Arc<Runtime>>::new()));
         let factory_runtimes = runtimes.clone();
-        let factory: AgentRuntimeFactory = Arc::new(move |option| {
+        let factory: AgentRuntimeFactory = Arc::new(move |option, _reasoning_effort| {
             let runtime = test_runtime(option.model.as_ref());
             factory_runtimes.lock().unwrap().push(runtime.clone());
             Ok(runtime)
@@ -16637,7 +17235,7 @@ mod tests {
         let initial_runtime = test_runtime("gpt-a");
         let expected_runtime = initial_runtime.clone();
         let factory: AgentRuntimeFactory =
-            Arc::new(|_| Err(anyhow::anyhow!("duplicate agent tool names: load_skill")));
+            Arc::new(|_, _| Err(anyhow::anyhow!("duplicate agent tool names: load_skill")));
         let config = AgentChatViewConfig::new(initial_runtime, ResourceContext::new(), vec![])
             .with_models(vec![first.clone(), second], Some(first.id.clone()), factory);
 
@@ -16689,6 +17287,18 @@ mod tests {
                 .to_string(),
             )),
             ModelResponse::text("已创建计划清单。"),
+            ModelResponse::tool_call(function_tool_call(
+                "c_plan_completed",
+                "update_plan",
+                json!({
+                    "plan": [
+                        {"step": "创建计划清单", "status": "completed"},
+                        {"step": "给出总结", "status": "completed"}
+                    ]
+                })
+                .to_string(),
+            )),
+            ModelResponse::text("计划已完成。"),
         ]));
         let runtime = test_runtime_with_model(model.clone());
         let config = AgentChatViewConfig::new(runtime.clone(), ResourceContext::new(), vec![]);
@@ -16709,9 +17319,13 @@ mod tests {
                 cx,
             );
         });
-        run_gpui_until(cx, || model.request_count() >= 3);
+        run_gpui_until(cx, || model.request_count() >= 5);
 
-        assert_eq!(3, model.request_count());
+        assert_eq!(
+            5,
+            model.request_count(),
+            "计划未完成时纯文本预告应触发自动续跑，完成计划后再收尾"
+        );
         let session = runtime.session(&session_id).expect("session should exist");
         let history = session.history_snapshot();
         assert!(history.items().iter().any(|item| {
@@ -16863,6 +17477,32 @@ mod tests {
     }
 
     #[test]
+    fn live_summaries_never_change_persisted_host_association() {
+        let original = agent_runtime::SessionHost {
+            id: "ssh-1".into(),
+            name: "原主机".into(),
+        };
+        let current = agent_runtime::SessionHost {
+            id: "ssh-2".into(),
+            name: "当前主机".into(),
+        };
+        let persisted = vec![
+            SessionSummary::new("selected", "选中任务", 10).with_host(Some(original.clone())),
+            SessionSummary::new("legacy", "旧任务", 9),
+        ];
+        let live = vec![
+            SessionSummary::new("selected", "选中任务", 11).with_host(Some(current.clone())),
+            SessionSummary::new("legacy", "旧任务", 10).with_host(Some(current)),
+        ];
+
+        let merged =
+            merge_live_session_summaries(persisted, &live, "selected", &HashSet::new(), false);
+
+        assert_eq!(Some(original), merged[0].host, "已有关联合理应保持原主机");
+        assert_eq!(None, merged[1].host, "旧会话不能实时挂到当前主机");
+    }
+
+    #[test]
     fn archived_sidebar_does_not_mix_in_live_workbench_tasks() {
         let archived = vec![SessionSummary::new("archived", "归档任务", 10)];
         let live = vec![SessionSummary::new("current", "当前任务", 30)];
@@ -16881,6 +17521,36 @@ mod tests {
         // 后台轮次方案：两侧切换都不再强停；ACP 的新建/切换也不取消在飞轮次。
         assert!(!should_stop_task_before_session_switch(Backend::Local));
         assert!(!should_stop_task_before_session_switch(Backend::Acp));
+    }
+
+    #[gpui::test]
+    fn command_palette_matches_history_host_name_and_id(cx: &mut TestAppContext) {
+        init_test_ui(cx);
+        let config =
+            AgentChatViewConfig::new(test_runtime("m"), ResourceContext::new(), Vec::new());
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+
+        view.update(cx, |view, _cx| {
+            view.sessions.push(
+                SessionSummary::new("host-history", "数据库巡检", 1).with_host(Some(SessionHost {
+                    id: "ssh-42".into(),
+                    name: "生产 API 主机".into(),
+                })),
+            );
+            for query in ["API 主机", "SSH-42"] {
+                let items = view.palette_items();
+                assert!(
+                    crate::command_palette::visible_items(&items, query)
+                        .iter()
+                        .any(|item| item.action
+                            == crate::command_palette::PaletteAction::OpenSession(
+                                "host-history".into()
+                            )),
+                    "命令面板应能按 {query} 找到历史任务"
+                );
+            }
+        });
     }
 
     /// 启动时那张初始会话也要记住自己的工作区。
@@ -16902,6 +17572,103 @@ mod tests {
                     .map(String::as_str),
                 Some("/tmp/navop-test-ws-a"),
                 "初始会话必须记住它的工作区，否则它在侧栏里会先显示成「未分组」"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn initial_session_freezes_host_on_first_save_and_legacy_sessions_stay_unassigned(
+        cx: &mut TestAppContext,
+    ) {
+        use agent_runtime::{ResourceId, ResourceKind, ResourceRef};
+
+        init_test_ui(cx);
+        let resources = ResourceContext {
+            current: Some(ResourceId::new("ssh-1")),
+            resources: vec![ResourceRef::new(
+                ResourceId::new("ssh-1"),
+                ResourceKind::Ssh,
+                "原主机",
+            )],
+        };
+        let config = AgentChatViewConfig::new(test_runtime("m"), resources, vec![]);
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+
+        view.update_in(cx, |view, _window, _cx| {
+            let uid = view.current_session.clone();
+            assert_eq!(
+                Some("原主机"),
+                view.sessions[0]
+                    .host
+                    .as_ref()
+                    .map(|host| host.name.as_str()),
+                "初始会话在首次落盘前也应显示主机归属"
+            );
+            view.resources = ResourceContext {
+                current: Some(ResourceId::new("ssh-2")),
+                resources: vec![ResourceRef::new(
+                    ResourceId::new("ssh-2"),
+                    ResourceKind::Ssh,
+                    "当前另一台主机",
+                )],
+            };
+            assert_eq!(
+                Some("ssh-2"),
+                view.session_host_for_save(&uid)
+                    .map(|host| host.id)
+                    .as_deref(),
+                "空白会话在首次落盘时应定格当时的主机"
+            );
+            view.resources = ResourceContext {
+                current: Some(ResourceId::new("ssh-1")),
+                resources: vec![ResourceRef::new(
+                    ResourceId::new("ssh-1"),
+                    ResourceKind::Ssh,
+                    "原主机",
+                )],
+            };
+            assert_eq!(
+                Some("ssh-2"),
+                view.session_host_for_save(&uid)
+                    .map(|host| host.id)
+                    .as_deref(),
+                "首次落盘后，当前连接变化不得改写已定格归属"
+            );
+            assert_eq!(
+                None,
+                view.session_host_for_save("legacy-without-host"),
+                "没有登记主机的旧会话不能从当前资源补归属"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn unassigned_new_session_does_not_gain_a_host_after_first_save(cx: &mut TestAppContext) {
+        use agent_runtime::{ResourceId, ResourceKind, ResourceRef};
+
+        init_test_ui(cx);
+        let config =
+            AgentChatViewConfig::new(test_runtime("m"), ResourceContext::new(), Vec::new());
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
+
+        view.update(cx, |view, _cx| {
+            let uid = view.current_session.clone();
+            assert_eq!(None, view.session_host_for_save(&uid));
+
+            view.resources = ResourceContext {
+                current: Some(ResourceId::new("ssh-late")),
+                resources: vec![ResourceRef::new(
+                    ResourceId::new("ssh-late"),
+                    ResourceKind::Ssh,
+                    "后来选择的主机",
+                )],
+            };
+            assert_eq!(
+                None,
+                view.session_host_for_save(&uid),
+                "首次落盘没有明确主机时，也不能在后续保存中误挂到另一台主机"
             );
         });
     }
@@ -16993,7 +17760,7 @@ mod tests {
         );
     }
 
-    /// `@` 菜单里除了业务资源还要有工作区文件，且遍历在后台跑完才并进来。
+    /// `@` 只列连接资源；工作区文件走附件，不应混进连接补全列表。
     #[gpui::test]
     fn gpui_workspace_files_join_the_mention_menu(cx: &mut TestAppContext) {
         init_test_ui(cx);
@@ -17027,8 +17794,8 @@ mod tests {
 
         let labels = view.read_with(cx, |view, cx| view.input.read(cx).mention_labels());
         assert!(
-            labels.iter().any(|label| label == "src/main.rs"),
-            "工作区文件该出现在 `@` 菜单里，实际 {labels:?}"
+            !labels.iter().any(|label| label == "src/main.rs"),
+            "工作区文件不应出现在 `@` 连接菜单里，实际 {labels:?}"
         );
         assert!(
             labels.iter().any(|label| label == "prod-db"),
@@ -17068,6 +17835,7 @@ mod tests {
             system_instruction: None,
             skills: agent_runtime::SkillContext::new(),
             workspace_root: None,
+            host: None,
             draft: None,
             context_tokens: None,
             acp: None,
@@ -17257,7 +18025,9 @@ mod tests {
     /// 就改写它，用户看到的就是「无分组的自己跑到分组下面去了」。
     #[gpui::test]
     fn opening_a_legacy_session_without_a_workspace_does_not_assign_one(cx: &mut TestAppContext) {
-        use agent_runtime::{HistoryItem, SessionId, SessionSnapshot};
+        use agent_runtime::{
+            HistoryItem, ResourceId, ResourceKind, ResourceRef, SessionId, SessionSnapshot,
+        };
         use one_core::llm::chat_history::AgentSessionRepository;
         use one_core::storage::GlobalStorageState;
 
@@ -17278,6 +18048,7 @@ mod tests {
             system_instruction: None,
             skills: agent_runtime::SkillContext::new(),
             workspace_root: None,
+            host: None,
             draft: None,
             context_tokens: None,
             acp: None,
@@ -17292,7 +18063,15 @@ mod tests {
             .expect("写入一条无归属旧会话");
         cx.update(|cx| cx.set_global(GlobalStorageState { storage }));
 
-        let config = AgentChatViewConfig::new(test_runtime("m"), ResourceContext::new(), vec![])
+        let resources = ResourceContext {
+            current: Some(ResourceId::new("ssh-current")),
+            resources: vec![ResourceRef::new(
+                ResourceId::new("ssh-current"),
+                ResourceKind::Ssh,
+                "当前主机",
+            )],
+        };
+        let config = AgentChatViewConfig::new(test_runtime("m"), resources, vec![])
             .with_workspace_root(std::path::PathBuf::from("/tmp/navop-test-ws-a"));
         let (view, cx) =
             cx.add_window_view(move |window, cx| AgentChatView::new(config, window, cx));
@@ -17308,6 +18087,18 @@ mod tests {
                 None,
                 view.session_roots.get(legacy_uid).map(String::as_str),
                 "点开旧会话只是看一眼，不该凭空给它定一个工作区归属"
+            );
+            assert_eq!(
+                None,
+                view.session_host_for_save(legacy_uid),
+                "旧会话也不能因为当前选中了 SSH 就补一个主机归属"
+            );
+            assert!(
+                crate::persistence::load_snapshot(cx, legacy_uid)
+                    .expect("旧会话仍可读取")
+                    .host
+                    .is_none(),
+                "查看旧会话不得把当前主机写回快照"
             );
         });
     }
@@ -17388,6 +18179,85 @@ mod tests {
             .expect("background running conversation should show loading in the sidebar");
         cx.debug_bounds(current_spinner_id)
             .expect("current running conversation should show loading in the sidebar");
+    }
+
+    /// 工作台的会话栏由外壳统一渲染（内建侧栏被宿主抑制），与 `render_session_row`
+    /// 是两套绘制。历史上「运行中」只做在后者上，于是切到工作台后运行效果全没了：
+    /// 一轮在跑，列表里那条会话跟空闲时长得一模一样。
+    #[gpui::test]
+    fn gpui_workbench_session_nav_shows_running_spinner(cx: &mut TestAppContext) {
+        init_test_ui(cx);
+        // 面板的内层视图是异步建的，依赖 provider/storage 全局；与真机同形地建一次。
+        cx.update(|cx| {
+            if !cx.has_global::<one_core::llm::GlobalProviderState>() {
+                cx.set_global(one_core::llm::GlobalProviderState::default());
+            }
+            if !cx.has_global::<one_core::storage::GlobalStorageState>() {
+                cx.set_global(one_core::storage::GlobalStorageState {
+                    storage: test_session_storage(),
+                });
+            }
+        });
+        let (shell, cx) = cx.add_window_view(move |window, cx| {
+            let panel = cx.new(|cx| crate::DefaultAgentChatPanel::new_workbench(window, cx));
+            crate::workbench::WorkbenchShell::new(
+                crate::workbench::WorkbenchShellConfig {
+                    panels: vec![crate::workbench::WorkbenchPanelEntry::new(
+                        crate::workbench::WorkbenchPanelKind::Chat,
+                        panel.clone(),
+                    )],
+                    session_nav: None,
+                    session_source: Some(panel),
+                    initial_state: crate::workbench::WorkbenchState::new(
+                        crate::workbench::WorkbenchPanelKind::Chat,
+                    ),
+                    theme: None,
+                    subscriptions: Vec::new(),
+                    workspace_root: None,
+                },
+                window,
+                cx,
+            )
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        let panel = cx
+            .update(|_, cx| shell.read(cx).session_source().cloned())
+            .expect("工作台会话栏应挂在面板上");
+        let uid = cx
+            .update(|_, cx| panel.read(cx).current_session_id(cx))
+            .expect("工作台应有一条当前会话");
+
+        let spinner_id: &'static str =
+            Box::leak(format!("workbench-session-running-spinner-{uid}").into_boxed_str());
+        assert!(
+            cx.debug_bounds(spinner_id).is_none(),
+            "空闲会话不该显示执行中指示"
+        );
+
+        // 链路一：后台会话开始跑（视图只 notify、不发事件）→ 面板转发重绘 → 外壳重排。
+        panel.update(cx, |panel, cx| {
+            panel.set_session_running(&uid, true, cx);
+        });
+        cx.run_until_parked();
+        cx.debug_bounds(spinner_id)
+            .expect("运行中的会话必须在工作台会话栏显示执行中指示");
+
+        // 链路二：一轮结束走面板事件；指示必须跟着消失，不能卡在「执行中」。
+        panel.update(cx, |panel, cx| {
+            panel.set_session_running(&uid, false, cx);
+            cx.emit(crate::DefaultAgentChatPanelEvent::TurnFinished {
+                session_id: uid.clone(),
+                turn_id: "turn-1".to_string(),
+                success: true,
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(spinner_id).is_none(),
+            "一轮结束后必须撤掉执行中指示"
+        );
     }
 
     #[gpui::test]
@@ -18052,7 +18922,7 @@ mod tests {
         let second = ComposerModelOption::new("ollama:qwen", "ollama", "Ollama", "qwen3:14b");
         let calls = Arc::new(AtomicUsize::new(0));
         let factory_calls = calls.clone();
-        let factory: AgentRuntimeFactory = Arc::new(move |option| {
+        let factory: AgentRuntimeFactory = Arc::new(move |option, _reasoning_effort| {
             factory_calls.fetch_add(1, Ordering::SeqCst);
             Ok(test_runtime(option.model.as_ref()))
         });
@@ -18069,7 +18939,7 @@ mod tests {
 
         assert!(
             binding
-                .switch_model(&second, &resources)
+                .switch_model(&second, None, &resources)
                 .expect("runtime switch should succeed")
         );
         // 空会话也一起搬过去：切模型不该凭空多出一个 session id。
@@ -18095,7 +18965,7 @@ mod tests {
         let first = ComposerModelOption::new("openai:gpt-a", "openai", "OpenAI", "gpt-a");
         let second = ComposerModelOption::new("ollama:qwen", "ollama", "Ollama", "qwen3:14b");
         let factory: AgentRuntimeFactory =
-            Arc::new(|option| Ok(test_runtime(option.model.as_ref())));
+            Arc::new(|option, _reasoning_effort| Ok(test_runtime(option.model.as_ref())));
         let resources = ResourceContext::new();
         let mut binding = RuntimeBinding::new(
             test_runtime(first.model.as_ref()),
@@ -18112,7 +18982,7 @@ mod tests {
 
         assert!(
             binding
-                .switch_model(&second, &resources)
+                .switch_model(&second, None, &resources)
                 .expect("runtime switch should succeed")
         );
 
@@ -18135,7 +19005,7 @@ mod tests {
         let first = ComposerModelOption::new("openai:gpt-a", "openai", "OpenAI", "gpt-a");
         let second = ComposerModelOption::new("ollama:qwen", "ollama", "Ollama", "qwen3:14b");
         let factory: AgentRuntimeFactory =
-            Arc::new(|_| Err(anyhow::anyhow!("duplicate agent tool names: load_skill")));
+            Arc::new(|_, _| Err(anyhow::anyhow!("duplicate agent tool names: load_skill")));
         let resources = ResourceContext::new();
         let initial_runtime = test_runtime(first.model.as_ref());
         let expected_runtime = initial_runtime.clone();
@@ -18148,7 +19018,7 @@ mod tests {
         let old_session = binding.session_id.clone();
 
         let error = binding
-            .switch_model(&second, &resources)
+            .switch_model(&second, None, &resources)
             .expect_err("runtime factory failure should be propagated");
 
         assert_eq!(error.to_string(), "duplicate agent tool names: load_skill");
@@ -18169,8 +19039,7 @@ mod tests {
             ..Default::default()
         };
 
-        let specs = runtime_specs_from_provider_configs(vec![config], ToolRegistry::new())
-            .expect("ollama provider config should build without network");
+        let specs = runtime_specs_from_provider_configs(vec![config], ToolRegistry::new());
 
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].option.provider_id.as_ref(), "7");
@@ -18221,6 +19090,65 @@ mod tests {
     }
 
     #[test]
+    fn unusable_provider_is_skipped_without_breaking_agent_chat() {
+        let unusable = ProviderConfig {
+            id: 7,
+            name: "CloudWithoutKey".to_string(),
+            provider_type: ProviderType::OpenAI,
+            model: "gpt-4o-mini".to_string(),
+            is_default: true,
+            ..Default::default()
+        };
+        let healthy = ProviderConfig {
+            id: 8,
+            name: "Local Ollama".to_string(),
+            provider_type: ProviderType::Ollama,
+            model: "qwen3:14b".to_string(),
+            ..Default::default()
+        };
+
+        let config = AgentChatViewConfig::from_provider_configs(
+            ResourceContext::new(),
+            vec![],
+            vec![unusable, healthy],
+            ToolRegistry::new(),
+        )
+        .expect("单个不可用 provider 不应阻断整个 AI 工作台");
+
+        assert_eq!(1, config.model_options.len());
+        assert_eq!(
+            config.selected_model_id,
+            Some(SharedString::from("provider:8:qwen3:14b"))
+        );
+        assert_eq!(config.runtime.services().model.model_name(), "qwen3:14b");
+    }
+
+    #[test]
+    fn all_unusable_providers_fall_back_to_unconfigured_chat_shell() {
+        let unusable = ProviderConfig {
+            id: 7,
+            name: "CloudWithoutKey".to_string(),
+            provider_type: ProviderType::OpenAI,
+            model: "gpt-4o-mini".to_string(),
+            is_default: true,
+            ..Default::default()
+        };
+
+        let config = AgentChatViewConfig::from_provider_configs(
+            ResourceContext::new(),
+            vec![],
+            vec![unusable],
+            ToolRegistry::new(),
+        )
+        .expect("所有 provider 不可用时仍应返回聊天壳，供用户去设置页修正");
+
+        assert!(config.model_options.is_empty());
+        assert_eq!(None, config.selected_model_id);
+        assert!(config.runtime_factory.is_none());
+        assert_eq!(config.runtime.services().model.model_name(), "unconfigured");
+    }
+
+    #[test]
     fn runtime_specs_factory_rejects_unknown_model_option() {
         let provider = ProviderConfig {
             id: 7,
@@ -18243,7 +19171,7 @@ mod tests {
         let unknown =
             ComposerModelOption::new("unknown:model", "unknown", "Unknown", "unknown-model");
 
-        let error = factory(&unknown)
+        let error = factory(&unknown, None)
             .err()
             .expect("unknown model option must fail closed");
 
@@ -18262,8 +19190,7 @@ mod tests {
             ..Default::default()
         };
 
-        let specs = runtime_specs_from_provider_configs(vec![config], ToolRegistry::new())
-            .expect("ollama provider config should build without network");
+        let specs = runtime_specs_from_provider_configs(vec![config], ToolRegistry::new());
 
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].option.provider_label.as_ref(), "Ollama");

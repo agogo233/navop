@@ -4,6 +4,715 @@ Navop user-facing release notes. Generate and review each bilingual version entr
 
 <!-- NAVOP_RELEASES -->
 
+## [v0.28.1-beta.1] - 2026-12-13
+
+#### 更新内容
+
+- 导入导出与文件传输统一为「先写暂存、成功后再替换」：本地导出、SFTP 上传/下载与目录替换、SCP 上传在失败时不再删除原文件或留下半截目标文件；FTP 在目标已存在且未确认覆盖时会在传输开始前直接拒绝，确认只对紧随其后的一次上传生效。
+- 「先清表再写入」的导入把清表并入同一导入会话：取消或失败时可以撤销清表结果；MySQL 等无法原子清表的驱动会在执行任何语句前拒绝，除非显式允许部分提交，避免出现清表成功、导入失败的空表。
+- 取消后的任务按真实终态结算：后台任务在取消请求后实际成功或失败时显示真实结果，不再一直停在「取消中」；导入、导出、SQL 转储等长任务在取消时及时停止后续查询并释放会话。
+- 结构同步与数据比较更可靠：执行选项沿用计划层的事务判断；跨库比较归一化外键命名空间，同步后再次比较保持一致。
+- 列头筛选在关闭筛选面板时改为整表过滤并回到第 1 页，命中行在其他分页时首页不再空白（#305）。
+- 服务端主动断开时立即释放 SSH 租约并淘汰共享连接槽位，按 Enter 重连不再等待到超时（#704）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.28.1-beta.1) 下载桌面端安装包。
+
+#### 修复与优化
+
+- 修复本地导出「先删旧文件再改名」在改名失败时新旧文件同时不可用：改为同目录暂存并 fsync 后发布，Windows 替换失败时还原备份并在错误里给出备份路径。
+- 修复外部驱动导入的清表语句在导入会话之外单独执行、后续中止无法恢复的问题。
+- 修复 CSV/TXT/JSON 导出在接收端写失败时仍继续查询并报告成功：现在反向停止后续查询，失败结果不再标记成功。
+- 修复查询 future 被丢弃时只读事务与 pinned session 不释放、空闲清理无法回收的问题，新增会话守卫在取消、异常与正常结束时统一回滚释放。
+- 修复 Oracle 执行失败后事务状态不确定仍回池、可能被后续任务意外提交的问题：失败显式回滚，无法确认时关闭连接且不回池。
+- 修复 MySQL 空数据导入在清表失败时仍标记「已清表」的误报，并补齐导入撤销、取消与事务回滚的回归测试（SQLite / PostgreSQL / MySQL 真实库）。
+- 修复 SCP 上传在 sink 协议已关闭的通道上执行 mv、远端只留下暂存文件却报成功的问题：现在要求退出码为 0，缺失退出码按失败处理并清理暂存。
+- 修复 Windows 构建在 `-D warnings` 下因未使用导入与变量失败，避免 CI 被阻断。
+
+#### What's New
+
+- Import/export and file transfers now follow stage-then-replace: local export, SFTP upload/download and directory replace, and SCP upload no longer delete the original file or leave a half-written target when the operation fails; FTP refuses an existing target before transferring anything unless the overwrite is confirmed, and that confirmation applies only to the next upload.
+- "Truncate then import" now runs inside the same import session, so a cancel or failure can undo the truncate; drivers that cannot truncate atomically (such as MySQL) refuse before executing anything unless partial commit is explicitly allowed, so you no longer end up with an emptied table and a failed import.
+- Cancelled tasks settle on their real outcome: a background task that actually succeeds or fails after a cancel request shows that result instead of staying in "cancelling"; long-running imports, exports and SQL dumps stop their remaining queries and release sessions promptly.
+- Structure sync and data comparison are more reliable: execution options follow the plan's transaction decision, and cross-database comparison normalizes foreign-key namespaces so a second comparison stays consistent after syncing.
+- Column filters now compile into a whole-table filter and return to page 1 when the filter panel closes, so matching rows on later pages no longer leave the first page blank (#305).
+- A server-initiated disconnect releases the SSH lease and retires the shared transport slot immediately, so pressing Enter to reconnect no longer waits for a timeout (#704).
+
+#### Fixes and Improvements
+
+- Fixed local export deleting the old file before renaming: a failed rename could make both versions unusable. Export now stages in the same directory, fsyncs, and publishes; on Windows a failed replace restores the backup and reports its path.
+- Fixed external-driver imports running TRUNCATE outside the import session, which made a later abort unable to recover.
+- Fixed CSV/TXT/JSON exports continuing to query and reporting success after the receiver failed to write: remaining queries now stop and the failed result is no longer reported as success.
+- Fixed read-only transactions and pinned sessions leaking when a query future was dropped, which prevented idle cleanup from reclaiming them; session guards now roll back and release on cancellation, error and normal completion.
+- Fixed Oracle returning a failed execution to the pool with an uncertain transaction state, which allowed later tasks to commit uncommitted work unexpectedly: failures now roll back explicitly, and unclear states close the connection instead of pooling it.
+- Fixed a false "truncated" report when an empty-data import failed to truncate the table in MySQL, and added regression coverage for import abort, cancellation and transaction rollback on real SQLite / PostgreSQL / MySQL databases.
+- Fixed SCP uploads running mv on a channel whose sink protocol was already closed, leaving only a staged file remotely while reporting success: the publish step now requires exit code 0 and treats a missing code as failure, cleaning up the staged file.
+- Fixed Windows builds failing under `-D warnings` because of unused imports and variables, so CI is no longer blocked.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.28.0...v0.28.1-beta.1
+
+## [v0.28.0] - 2026-12-09
+
+#### 更新内容
+
+- 设置 → 模型服务新增合作方接入区：Infistar 卡片一键填入默认 Base URL，旁边直接给「获取 API Key」链接和常用模型候选（Claude / GPT / Gemini / DeepSeek 等），新用户可领人民币 5 元体验额度。
+- AI 工作台空态与对话输入框的模型选择器接入同一入口：未配置 Key 时显示「Infistar · 领 5 元额度」，点击直接打开注册领额度页，不再只是提示去配置供应商。
+- 模型区在还没拉到模型列表时先展示一组常用模型，勾选即可直接使用；已有配置的提供商把类型切到「Infistar」时，同样会看到领 Key 入口与模型候选。
+- 运行 SQL 文件窗口新增只读的目标行（连接 / 数据库 / 模式），执行日志首行记录目标数据库；从模式节点右键运行时按节点元数据落到对应库，不再静默退回连接默认库。
+- 相关文案同步简体中文 / 繁体中文 / English 三语。
+
+#### 修复与优化
+
+- Infistar 独立为提供商类型：默认 Base URL、领 Key 链接与模型候选都按类型推导，不再混进 OpenAI 自定义配置。
+- 修复在模式节点（如 `public`）上右键运行 SQL 文件时语句落到连接默认库：目标库与模式改为按节点元数据推导，与「转储 SQL 文件」入口保持一致。
+- 修复终端命令已经退出、只因对端不发 Eof/Close 就报 15s/30s 超时：收到退出码后进入 1.5s 收尾窗口及时返回；后台命令支持不设截止时间，新增 `sshPoll` / `sshRead` / `sshCancel` 增量读取与取消，长跑命令（如 `docker logs -f`）可用。
+- 修复 Public MCP 增量读取窗口按字节切分导致半个汉字变乱码：改为按 UTF-8 字符边界切分。
+- 修复同栏页签拖动不能排序、终端页签被优先合并成分屏：同栏拖动恢复排序，内容区投放仍走分屏。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.28.0) 下载桌面端安装包。
+
+#### What's New
+
+- Settings → Model providers gains a partner onboarding area: the Infistar card fills the default base URL in one click and sits next to a "Get API key" link plus suggested models (Claude / GPT / Gemini / DeepSeek and more); new users can claim 5 CNY of trial credit.
+- The AI workbench empty state and the chat composer's model picker share the same entry: without a key they show "Infistar · 5 CNY credit" and open the signup page directly instead of only asking you to configure a provider.
+- The models section lists a few suggested models before a model list is available, so you can tick one and start right away; switching an existing provider's type to Infistar surfaces the same key link and suggestions.
+- The Run SQL File window now shows a read-only target row (connection / database / schema) and logs the target database as the first line; running from a schema node uses that node's metadata and no longer falls back to the connection default database.
+- Copy is available in Simplified Chinese, Traditional Chinese and English.
+
+#### Fixes and Improvements
+
+- Infistar is now its own provider type: the base URL, key link and suggested models are derived from the type instead of being mixed into an OpenAI custom configuration.
+- Fixed Run SQL File from a schema node (e.g. `public`) executing against the connection default database: the target database and schema are now derived from node metadata, matching the SQL dump entry point.
+- Fixed terminal commands reporting a 15s/30s timeout although they had already exited because the peer never sends Eof/Close: a 1.5s drain window after the exit status returns promptly. Background commands can now run without a deadline, and `sshPoll` / `sshRead` / `sshCancel` add incremental reads plus cancellation for long-running commands such as `docker logs -f`.
+- Fixed garbled half characters in Public MCP incremental read windows by splitting on UTF-8 character boundaries.
+- Fixed same-column tab drag reordering, which previously merged terminal tabs into a split instead; reordering is restored while content-area drops still create splits.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.27.0...v0.28.0
+
+## [v0.27.0] - 2026-12-08
+
+#### 更新内容
+
+- 建库授权：新建数据库改为按库名逐条授权，支持填写角色名并记住上次填写；授权语句实时并入 SQL 预览，角色不存在与执行失败分别提示。
+- 表设计器支持字符列长度单位：驱动声明支持时可选择 BYTE / CHAR（达梦、Oracle 已接入），长度列宽度一并放宽。
+- SQL 结构导出新增「覆盖同名表」：每张表先写 `DROP TABLE IF EXISTS ... CASCADE`，方便把结构脚本重复导入已有对象的库。
+- 窗口透明度覆盖全部主题表面：通知、颜色选择器、滚动条等统一跟随透明度，终端、Markdown 编辑器、ER 图画布与 AI 工作台在调整后实时刷新，不再停留在创建时的快照。
+- 标签页状态配色更清楚：已完成用绿色、后台运行用蓝色、待审批用橙黄色、普通提醒用强调色；新增可自定义的标签重命名快捷键（默认 `alt-shift-r`）。
+- 连接侧栏头部操作重排，常用操作更集中。
+
+#### 修复与优化
+
+- PostgreSQL SQL 导出/导入保真大修：序列完整定义（START / INCREMENT / MINVALUE / MAXVALUE / CACHE / CYCLE）、identity 与生成列属性、分区表与外部表、自定义类型（enum / domain / composite / range）都能正确导出并回放；循环外键改为「先建表 → 导数据 → 补外键」三段式。
+- 导出数据改为带确定性 ORDER BY 的 keyset 分页，并在 REPEATABLE READ 快照中读取，避免并发写入造成重复或漏行；字符串统一 `E'...'` 转义，单条 INSERT 限制 4MB。
+- 单表导出失败不再同时显示 Error 和「Export completed」：导出结果携带错误列表，失败的文件末尾追加 `EXPORT INCOMPLETE` 标记。
+- 修复 PostgreSQL 转储到空库报 `relation "xxx_id_seq" does not exist`：建表前补 `CREATE SEQUENCE IF NOT EXISTS`，建表后补 `OWNED BY`，数据导入后按实际值 setval；身份列按 `GENERATED BY DEFAULT AS IDENTITY` 导出。
+- 修复运行 SQL 文件遇错停止时统计停在「总语句 0 / 时间 0.00s」。
+- 修复关闭数据库后 Navop 仍占用会话、删除数据库报 SQLSTATE 55006：关闭数据库现在按库名摘除并并发关闭连接。
+- 修复终端窗口透明度不生效：终端底色原来被三层容器重复叠加，50% 实际接近 87.5%；现在只绘制一次。
+- 修复 TUI 退出后鼠标 SGR 序列泄漏到 shell 提示符：鼠标上报改为读取实时终端模式。
+- 修复 ClickHouse 多行粘贴异常：兼容旧版 replxx 只把 CR 当作换行。
+- 修复密集输出时界面卡顿：钥匙串检测与命令回显不再同步等待终端解析锁。
+- 修复多个标签页各自常驻 `codex-acp` 进程、退出后残留孤儿进程：面板关闭与退出时释放 ACP 连接。
+- 修复快捷键重绑误杀同键位的全局快捷键、设置页快捷键按钮串行；通知统一改为顶部居中；建库后同一数据库在树中不再出现两次。
+- 收紧 `db.query` 的只读校验：堆叠写语句不再被当作查询执行。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.27.0) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- Database creation grants: creating a database now grants per database name; you can fill in a role name and it is remembered, the GRANT statements are appended to the SQL preview live, and missing roles are reported separately from execution failures.
+- Column length units in the table designer: BYTE / CHAR can be selected when the driver supports it (DM and Oracle are wired up), with wider length columns.
+- SQL schema export gains "Overwrite existing tables": each table is preceded by `DROP TABLE IF EXISTS ... CASCADE` so the schema script can be re-imported into a database that already has the objects.
+- Window opacity now covers every themed surface: notifications, the color picker and scrollbars all follow it, and the terminal, Markdown editor, ER diagram canvas and AI workbench refresh live instead of keeping their creation-time snapshot.
+- Clearer tab status colors: completed is green, background activity is blue, pending approval is amber and general reminders use the accent color; the tab rename shortcut is now customizable (defaults to `alt-shift-r`).
+- Reorganized the connection sidebar header actions to group frequent operations.
+
+#### Fixes and Improvements
+
+- Overhauled PostgreSQL SQL export/import fidelity: complete sequence definitions (START / INCREMENT / MINVALUE / MAXVALUE / CACHE / CYCLE), identity and generated-column attributes, partitioned and foreign tables, and custom types (enum / domain / composite / range) now round-trip; cyclic foreign keys use a create-tables → load-data → add-foreign-keys three-phase export.
+- Data export now uses deterministic keyset pagination with an ORDER BY and reads inside a REPEATABLE READ snapshot, so concurrent writes no longer duplicate or skip rows; strings use `E'...'` escaping and a single INSERT is capped at 4MB.
+- A failed single-table export no longer reports both Error and "Export completed": the result carries the error list and the file ends with an `EXPORT INCOMPLETE` marker.
+- Fixed PostgreSQL dumps failing on an empty database with `relation "xxx_id_seq" does not exist`: `CREATE SEQUENCE IF NOT EXISTS` is emitted before the table and `OWNED BY` after it, serials are realigned with setval after the data load, and identity columns are exported as `GENERATED BY DEFAULT AS IDENTITY`.
+- Fixed the run-SQL-file statistics staying at "0 statements / 0.00s" when execution stops on an error.
+- Fixed closing a database leaving Navop's sessions open, which made DROP DATABASE fail with SQLSTATE 55006; closing a database now detaches and closes connections concurrently by database name.
+- Fixed terminal window opacity having no visible effect: the terminal background was painted by three stacked containers, making 50% behave like nearly 87.5%; it is now painted exactly once.
+- Fixed mouse SGR sequences leaking into the shell prompt after a TUI exits: mouse reporting now reads the live terminal mode.
+- Fixed multi-line paste in ClickHouse by sending CR where legacy replxx only treats CR as a newline.
+- Fixed UI stalls under dense output: keychain detection and command echo no longer wait synchronously on the terminal parse lock.
+- Fixed every tab keeping its own `codex-acp` process and orphan processes surviving app exit: ACP connections are released when a panel closes and during shutdown.
+- Fixed shortcut rebinding breaking global shortcuts on the same key, buttons in the shortcuts settings firing as one another, notifications now appear top-center, and a newly created database no longer shows up twice in the tree.
+- Tightened `db.query` read-only validation so stacked write statements are no longer treated as queries.
+- Split the macOS arm64 release build into three parallel jobs, fixing the release timeout that hit v0.26.3.
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.26.3...v0.27.0
+
+## [v0.26.3] - 2026-12-04
+
+#### 更新内容
+
+- 终端交互与钥匙串：SSH 登录提示新增钥匙串自动填写，自动匹配失败时弹出 WindTerm 风格钥匙串选择浮窗；终端支持 Shift+方向键透传、鼠标报告模式下 Ctrl+Click 打开链接、多行粘贴框滚动。
+- 终端分屏：把终端标签页拖到另一个标签页即可合并为分屏，新增左右 / 上下分屏默认比例设置，以及 8 项可自定义的分屏快捷键。
+- 快捷键扩展：历史搜索（Ctrl+Alt+R）、逐词接受建议、标签快速切换（Ctrl+Shift+J）、标签左右移动均可自定义。
+- 编辑器与 Markdown：本地 / 远程编辑器统一「内嵌 / 置顶浮窗」呈现方式，点击同一文件名可在两者间切换；远程 `.md` 改用 NotesView 渲染，并修复 CRLF 与列表内代码块的解析。
+- 会话恢复：重启恢复 SSH 终端时会补齐运行时凭据解析并等待主密钥解锁；退出关闭标签前保存终端最近输出的纯文本快照，重启时附带分隔线回显。
+
+#### 修复与优化
+
+- 修复 SSH 登录首屏的 MOTD / 欢迎信息缺失的问题。
+- 修复模型流式输出缺少收尾信号时把半截引导句当成最终答复、以及工具调用分片被静默丢弃的问题；被截断的工具调用不再执行。
+- 收紧 SSH expect 凭据提示的匹配规则：仅识别常见的密码 / 口令提示，避免误判。
+- 修复启动恢复 SSH 终端时认证失败的问题（凭据解析与主密钥解锁时序）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.3) 下载桌面端安装包
+
+---
+
+#### What's New
+
+- Keychain auto-fill for SSH login prompts: when automatic matching fails, a WindTerm-style keychain picker appears; the terminal now passes Shift+arrow keys through, opens links with Ctrl+Click in mouse-report mode, and scrolls the multi-line paste box.
+- Terminal split view: drag a terminal tab onto another tab to merge them into a split; default left/right and top/bottom split ratios are configurable along with eight customizable split shortcuts.
+- More customizable shortcuts: history search (Ctrl+Alt+R), per-word suggestion acceptance, quick tab switching (Ctrl+Shift+J), and moving tabs left or right.
+- Editor and Markdown: local and remote editors share a unified inline / floating presentation with click-to-toggle by filename; remote `.md` files are rendered by NotesView, with CRLF and fenced-code-in-list parsing fixed.
+- Session restore: restored SSH terminals now resolve runtime credentials and wait for the master-key unlock; the last plain-text output is snapshotted before closing a tab and replayed after a restart.
+
+#### Fixes and Improvements
+
+- Fixed the missing SSH login MOTD / welcome banner.
+- Fixed streamed replies ending on a leading sentence when the finish signal was missing, and tool-call chunks being silently dropped; truncated tool calls are no longer executed.
+- Tightened SSH expect credential prompt matching to common password / passphrase prompts to avoid false positives.
+- Fixed SSH authentication failures when restoring terminals after startup (credential resolution and master-key unlock timing).
+
+**Full Changelog**: https://github.com/feigeCode/navop/compare/v0.26.2...v0.26.3
+
+## [v0.26.2] - 2026-12-03
+
+#### 更新内容
+
+- 终端支持调整行高：可在终端设置中调整行间距，长输出或大字号场景下行数展示更紧凑。
+- 临时连接的 SSH 终端也能被侧边栏 AI 发现，临时排障会话不再从 AI 上下文中消失。
+
+#### 修复与优化
+
+- 修复 PostgreSQL 整库 / schema 转储后导入失败（`relation ... does not exist`，SQLSTATE 42P01）的问题：SQL 格式导出前按外键依赖对表做稳定拓扑排序，父表先建；外键依赖查询失败时保持原顺序，环形外键按原序兜底。
+- 补齐 SQLite、SQL Server、Oracle 的外键元数据查询，转储排序对新增引擎同样生效；MySQL / PostgreSQL 复用已有实现，SQL Server 的建表与依赖查询共用同一段 SQL。
+- 修复布尔值导出在部分外部驱动方言下生成不兼容字面量的问题：现在按驱动方言输出。
+- 修复启动锁解锁后恢复数据库标签失败的问题：恢复流程会等待启动锁释放，再重建标签连接。
+- 修复部分驱动不支持多行 `VALUES` 时导入 / 插入报错的问题：按驱动能力生成单行或多行 INSERT。
+- 修复 ACP 新建对话的地址分配：打开历史会话不再覆盖当前会话的地址。
+- 修复 SSH 登录 MOTD / 欢迎信息在命令回显之后才到达时被吞掉的问题。
+- 修复扩展 `shell:exec` 权限过高的问题，降为普通权限；同时修复 macOS 非规范路径（如符号链接、尾随斜杠）下的 `fs` 授权判定。
+- 修复首页分组筛选在部分布局下不可见、行为不一致的问题。
+- 对象页签的行数列表头标注为「估算值」，避免与精确计数混淆。
+- 优化发布构建：同一平台的全量与独立产品共用一个 runner，构建 runner 从 14 个减少至 6 个。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.2) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- Terminal line height is now adjustable: tweak line spacing in terminal settings to show more rows in long-output or large-font scenarios.
+- Temporary SSH terminals are now discoverable by the sidebar AI, so ad-hoc troubleshooting sessions no longer disappear from AI context.
+
+#### Fixes and Improvements
+
+- Fixed PostgreSQL full-database / schema dumps failing to import with `relation ... does not exist` (SQLSTATE 42P01): SQL exports now run a stable topological sort over foreign-key dependencies so parent tables are created first; if the dependency query fails the original order is kept, and cyclic foreign keys fall back to the original order.
+- Added foreign-key metadata for SQLite, SQL Server and Oracle, so dump ordering applies to those engines too; MySQL and PostgreSQL reuse their existing queries, and SQL Server now shares one SQL statement between DDL export and dependency lookup.
+- Fixed booleans being exported with literals unsupported by some external driver dialects: the literal now follows the driver dialect.
+- Fixed database tab restore failing after the startup lock is released: restore now waits for the lock before reconnecting tabs.
+- Fixed imports / inserts failing on drivers that do not support multi-row `VALUES`: INSERT statements are now built as single- or multi-row according to driver capability.
+- Fixed ACP new-conversation address allocation: opening a historical conversation no longer overwrites the current conversation's address.
+- Fixed the SSH login MOTD / welcome banner being swallowed when it arrives after the command echo.
+- Fixed the extension `shell:exec` permission being too broad by demoting it to a normal permission; also fixed `fs` authorization for non-canonical macOS paths (symbolic links, trailing slashes).
+- Fixed the home page group filter being invisible or inconsistent across layouts.
+- The row count column header on object tabs is now labeled as an estimate to avoid confusion with exact counts.
+- Optimized release builds: full and standalone products on the same platform share one runner, reducing build runners from 14 to 6.
+
+## [v0.26.1] - 2026-12-02
+
+#### 更新内容
+
+- 本次为稳定性修复版本，未引入新功能。
+
+#### 修复与优化
+
+- 修复用中文标题新建文本笔记时闪退的问题：标题以中文等多字节字符开头、且没有手动带 `.txt` 后缀时，点「确定」会让整个应用退出；现在会正常生成文件名并创建笔记。
+- 修复重启后恢复的数据库标签连接失败（28P01）的问题：恢复标签时会像正常打开一样先解析运行时凭据，密钥 / 密码引用不再被原样交给会话。
+- 修复执行 SQL 或切换 schema 后会话一直被标记为「占用」、以及关闭数据库标签时可能长时间等待的问题：执行结束即释放会话占用，关闭会话改为并发断开，并对等待连接锁和断连本身分别限时，驱动卡死时也能及时关掉标签。
+- 修复原生 RDP 连接空闲时鼠标失效（键盘仍可用）的问题：空闲窗口不再被误判为有浮层内容，鼠标命中测试恢复正常。
+- 修复 SSH 登录时首屏 MOTD / 登录欢迎信息在 shell 集成 Bootstrap 阶段被吞掉的问题。
+- 修复 SQL 编辑器在子查询中无法补全表字段的问题。
+- 数据库连接表单在「堡垒机直连」时，把用户名 / 密码标签改为「堡垒机账号」「堡垒机密码」，避免被误认为目标资产凭据。
+- 修复 AI Agent 在计划未完成时把文字预告当成最终答复、剩余步骤不再执行的问题：现在会自动续跑未完成步骤，连续两次纯文本空转后暂停并展示剩余步骤，不会无限请求或伪报完成。
+- 快速 SSH 的提示文案明确了自定义端口写法（`ssh -p 2222 user@host` 或 `ssh user@host:2222`），用非默认端口建立的临时连接名称也会带上端口，便于区分。
+- 优化桌面端发布构建：同一平台的全量与独立产品共用一个构建 runner，逐产品编译并复用共享缓存，构建 runner 从 14 个减少至 6 个，保持各产品的依赖与打包边界。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.1) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- This is a stability release with no new features.
+
+#### Fixes and Improvements
+
+- Fixed a crash when creating a text note with a Chinese title: a title starting with a multi-byte character and without an explicit `.txt` suffix used to quit the whole app on confirm; the file name is now generated normally.
+- Fixed restored database tabs failing to connect after a restart (28P01): tab restore now resolves runtime credentials the same way a normal open does, instead of passing raw repository parameters to the session.
+- Fixed sessions staying marked in use after running SQL or switching schema, and database tabs sometimes taking a long time to close: the session claim is released when execution finishes, closing disconnects sessions concurrently, and both the lock wait and the disconnect are bounded so a stuck driver no longer blocks closing a tab.
+- Fixed the mouse becoming unresponsive (while the keyboard still worked) on idle native RDP connections: idle windows are no longer misdetected as having deferred overlay content, restoring hit testing.
+- Fixed the login MOTD / welcome banner being swallowed during the shell-integration bootstrap phase on SSH connections.
+- Fixed table field completion inside subqueries in the SQL editor.
+- The connection form now labels the username / password fields as "Bastion account" / "Bastion password" when using direct bastion mode, so they are not mistaken for target asset credentials.
+- Fixed the AI Agent treating a text-only preview as the final answer while plan steps remain: it now continues unfinished steps automatically, pauses after two consecutive no-tool turns and shows the remaining steps instead of looping or reporting false success.
+- Quick SSH hints now spell out the custom-port syntax (`ssh -p 2222 user@host` or `ssh user@host:2222`), and temporary connections created on a non-default port include the port in their name.
+- Optimized desktop release builds: full and standalone products on the same platform now share one build runner while compiling separately and reusing shared caches. Build runners are reduced from 14 to 6, while each product keeps its own dependency and packaging boundaries.
+
+## [v0.26.0] - 2026-12-01
+
+#### 更新内容
+
+- 原生 JSON 工具增强：工具箱提供内置 JSON 入口，新增「压缩」（只移除空白、不改动任何数据）、「精简数组」（树中只保留每个数组的首项，不修改原文）、「转义 / 反转义」严格 JSON 字符串字面量，并支持按字段名搜索、显示匹配计数与上一个 / 下一个跳转。
+- SFTP 支持服务端打包下载：选中多个文件或目录后可「下载为 tar.gz」，服务端生成临时归档后走现有传输队列下载，完成即清理；复用当前 SSH 会话，不再触发二次 MFA，FTP 连接不提供该操作。
+- 终端侧边栏的扩展面板支持原地放大：标题栏放大按钮让面板铺满终端内容区（右侧仅保留工具条），仍是同一个页面实例与连接，不重连、不新开页签；切换或关闭面板时自动还原。
+- 本地目录 / 开发目录安装的 NSH 扩展首次打开时，高风险权限（shell、网络等）与剪贴板能力需逐条确认，批准结果写入磁盘并跨启动留存；批准记录损坏时按未批准处理。
+- 页签选中态强化：活动页签改用 accent 描边与更亮的标题颜色，深色主题下不再与未选中页签混淆。
+- AI 对话的流式输出改为按帧合并刷新，长回复滚动更顺滑；工作台会话侧栏补全键盘操作。
+
+#### 修复与优化
+
+- 扩展升级不再重复申请权限：批准身份只认扩展 id 与排序后的高风险权限集合（不含版本号），权限没变就沿用已有批准，只有新增高风险权限才重新确认。
+- 修复终端命令历史混入 `#1795775464` 这类 bash 时间戳标记行的问题：本地与 SSH 历史解析都跳过标记行，并在导入时清理旧版本已写入的标记。
+- 修复表头列宽拖动时列宽在指针两侧来回抖动的问题（一次 40px 拖动会变成 80px），改为按拖动起点锚定宽度；Redis 值表同步修复。
+- 修复 AI 工作台侧栏点开会话就把它顶到「刚刚」并重排列表的问题：被动落盘不再刷新更新时间；侧栏同时恢复「执行中」指示，后台并行会话也能实时更新。
+- 修复 AI 会话发送后草稿蓝点残留。
+- 修复扩展市场「有更新」筛选点击无反应，以及「全部」无法退出过滤的问题。
+- 修复导入连接弹窗内容超出窗口时按钮与状态行被截断的问题：正文改为滚动区、状态行固定在底部；v3 迁移包缺密码时直接聚焦密码框并说明原因，JSON 解析失败会带出行列位置。
+- 终端扩展面板打开时携带所属终端的 session / connection 信息，多 SSH 会话下不再落到别的连接。
+- 终端侧边栏的字体大小、滚屏历史行数、tmux socket 以及各面板搜索框改用终端主题配色，浅色应用主题配深色终端时不再看不清输入内容。
+- 扩展面板的放大 / 还原按钮改用成对的 maximize-2 / minimize-2 图标，提示框跟随终端配色。
+- Codex ACP 会话首轮不再误报「此前的上下文不再可用」：没有 rollout 时静默新建，同时把 codex-acp 预设升级到 2.12.1。
+- 升级 GPUI Fast / GPUI Kit 组件与 Rust 工具链到 1.100.0，并修复 Windows 窗口句柄导入与旧版 Rust 编译兼容。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.26.0) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- The native JSON tool is now stronger: the toolbox exposes a built-in JSON entry with Minify (removes whitespace without changing any value), Simplify arrays (shows only the first item of each array in the tree without modifying the source), Escape / Unescape for strict JSON string literals, and field-name search with match counts and previous / next navigation.
+- SFTP gains server-side archive downloads: select several files or directories and choose "Download as tar.gz"; the server builds a temporary archive, the existing transfer queue downloads it, and the archive is cleaned up afterwards. The current SSH session is reused, so no second MFA prompt, and the action is hidden for FTP connections.
+- Terminal sidebar extension panels can now be maximized in place: the maximize button fills the terminal content area (leaving only the toolbar on the right) while staying on the same page instance and connection — no reconnect and no extra tab — and the panel restores automatically when switching or closing.
+- The first time an NSH extension installed from a local or development directory is opened, its high-risk permissions (shell, network, and so on) and clipboard access must be confirmed item by item; approvals are persisted across launches, and a damaged approval record is treated as not approved.
+- Selected tabs are easier to spot: the active tab now uses accent-colored borders and a brighter title color instead of blending into unselected tabs in dark themes.
+- AI chat streaming output is now flushed once per frame for smoother scrolling on long replies, and the workbench session sidebar has fuller keyboard support.
+
+#### Fixes and Improvements
+
+- Extension upgrades no longer re-request permissions: approval identity is now the extension id plus the sorted set of high-risk permissions (the version is excluded), so an upgrade keeps the existing approval when the capability set is unchanged and only new high-risk permissions trigger a new prompt.
+- Fixed bash timestamp marker lines such as `#1795775464` showing up in terminal command history: local and SSH history parsing now skip them, and markers already stored by older versions are cleaned up on import.
+- Fixed table header column widths jittering back and forth around the pointer while dragging (a 40px drag used to move the column by 80px); the width is now anchored to the drag start, and the same fix is applied to Redis value tables.
+- Fixed opening a session in the AI workbench sidebar bumping it to "just now" and reordering the list: passive saves no longer touch the updated time; the sidebar also shows the running indicator again, including for parallel background sessions.
+- Fixed the draft dot lingering after an AI message was sent.
+- Fixed the extension marketplace "Updates only" filter doing nothing when clicked, and "All" being unable to leave that filter.
+- Fixed the import-connection dialog clipping its buttons and status line when the content is taller than the window: the body scrolls while the status line stays pinned at the bottom; a v3 bundle without a password now focuses the password field with an explanation, and JSON parse failures report their line and column.
+- Terminal extension panels now open with their terminal's session and connection context, so they no longer land on a different connection when several SSH sessions are open.
+- Terminal sidebar font size, scrollback lines, tmux socket and the search fields in every panel now use the terminal palette, so inline inputs stay readable when a light app theme meets a dark terminal theme.
+- The extension panel maximize / restore buttons use the matching maximize-2 / minimize-2 icons, and their tooltip follows the terminal palette.
+- Codex ACP sessions no longer show a false "previous context is no longer available" alert on the first turn: a session without a rollout starts fresh silently, and the codex-acp preset is bumped to 2.12.1.
+- Upgraded GPUI Fast / GPUI Kit and the Rust toolchain to 1.100.0, and fixed the Windows window-handle import plus older-Rust compilation compatibility.
+
+## [v0.24.5] - 2026-11-30
+
+#### 更新内容
+
+- 远程文件协议新增 SCP 支持：连接可选 SCP（复用同一 SSH 连接，无需额外配置），远端不支持 scp 命令时整体退回该连接上的 SFTP 子系统并说明原因。
+- 终端快捷指令横条恢复为仅常驻展示置顶指令：v0.24.4 引入的「有分组就把全部指令平铺到底部」已回退，快捷指令弹层里的搜索、分组、编辑与全量管理保持不变。
+
+#### 修复与优化
+
+- 修复终端命令栏折叠行在存在分组时显示全部快捷指令的问题，底部横条只保留置顶指令，并补充回归测试。
+- 扩展安装与卸载按目标互斥：同一扩展的并发安装 / 卸载不再互相覆盖，语言包按子项单独加锁。
+- 扩展 IPC 通知队列限制长度并保留丢弃统计，异常扩展刷屏时不再拖垮宿主。
+- 扩展失败终态统一退役进程、会话与订阅等资源；市场扩展在权限确认后重新校验包身份。
+- 终端侧边栏统一使用终端主题配色：文件管理器路径面包屑改为自绘并使用终端前景色（修复浅色应用主题下当前目录几乎不可见）、服务器监控的次要文字与 CPU 图表改用终端配色、侧边栏内联输入框与按钮不再回落到应用主题。
+- 传输失败时带出实际执行的远端命令、退出码、已收字节数与 stderr，便于定位堡垒机 / scp 版本差异问题。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.5) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- Remote file protocol now supports SCP: connections can browse and transfer over SCP (reusing the SSH connection), and fall back to the SCP-free SFTP subsystem on the same connection with an explanation when the remote rejects `scp`.
+- The terminal quick-command bar shows pinned commands only again: the "flatten every command when groups exist" behavior introduced in v0.24.4 is reverted, while search, grouping, editing and full management in the quick-command popover are unchanged.
+
+#### Fixes and Improvements
+
+- Fixed the terminal command bar's collapsed row listing every quick command when groups existed; the row keeps pinned commands only, with a regression test added.
+- Extension installs and uninstalls are now mutually exclusive per target, so concurrent operations on the same extension no longer overwrite each other; language packs are locked per sub-item.
+- The extension IPC notification queue is bounded and keeps drop statistics, so a misbehaving extension that spams notifications can no longer flood the host.
+- Failed extension states now retire their process, session and subscription resources, and marketplace extensions re-verify their package identity after the permission prompt.
+- The terminal sidebar now renders entirely in the terminal palette: the file-manager path breadcrumb is drawn with terminal foreground colors (the current directory is no longer nearly invisible under a light app theme), server-monitor secondary text and CPU charts use terminal colors, and inline sidebar inputs and buttons no longer fall back to the app theme.
+- Transfer failures now report the remote command that ran, its exit code, received bytes and stderr, making gateway and scp-version differences diagnosable.
+
+## [v0.24.4] - 2026-11-29
+
+#### 更新内容
+
+- 远程文件协议新增 SCP，复用 SSH 连接传文件：上传、下载、目录浏览、改名、权限与文件读写均可用，连接表单可在 SFTP / SCP 之间选择（issue #634）。
+- SSH 直接支持 PuTTY `.ppk` 私钥（v2 / v3，含口令加密），私钥行新增「复制公钥」，一键得到可粘贴进 `authorized_keys` 的公钥行（issue #558）。
+- SSH 支持 ProxyCommand 连接方式，`%h` / `%p` / `%%` 按 OpenSSH 习惯替换，优先级高于跳板机与 HTTP/SOCKS 代理（issue #540）。
+- 批量操作支持修改选中 SSH 连接的用户名、密码与图标；导入预览支持全选与 Shift 区间选择（issue #62）。
+- 新增工具箱，支持右键菜单与自定义快捷键。
+- 终端命令历史：没有 shell 集成的设备可选「记录键入命令到历史」，靠回显确认、不记录密码；shell 历史文件会导入命令历史库，兼容 `$HISTFILE`、`.sh_history`、`.history` 等常见文件（issue #570）。
+- 新增默认终端编码设置（UTF-8 / GBK / GB18030 / Big5 / Shift_JIS 等），新建 SSH 与快速连接直接使用；快捷指令横条按分组常驻展示，本地终端粘贴图片时保存到临时目录并粘贴路径（issue #345、issue #486）。
+- 文件传输支持互拖：远端文件可拖到本地面板指定目录下载，也可「下载到…」选定本地目录；本地文件可拖出窗口交给系统文件管理器；拖到远端目录行即上传或服务端搬运；终端侧边栏文件管理器支持拖拽移动文件（issue #608、issue #320）。
+- 远程文件编辑器支持格式化 JSON / YAML、保存时定位语法错误、容忍 JSONC 注释与尾逗号，并新增「格式化文档」快捷键（issue #621）。
+- 数据库表设计器支持批量添加列，兼容「列名 类型(长度)」写法，批量加列对话框补齐确认与取消（issue #30 #7）。
+- 数据库连接表单支持标记环境，生产库在 SQL 工具栏常驻提示；并支持「连接时询问凭据」，打开页签时再补录用户名与密码（issue #30 #5、issue #39）。
+- SQL 编辑器补齐 Navicat 风格快捷键：F7 运行光标处语句、运行全部 / 当前语句、`ctrl-h` 打开最近执行的 SQL、大小写转换、删行 / 复制行 / 上移交换行（issue #594）。
+- 查询支持「另存为文件…」选择目录与文件名，并可自定义 SQL 查询目录（issue #112）。
+- 列筛选支持手动输入结果集之外的值，重开筛选面板时保留已生效的自定义筛选（issue #305）。
+- 笔记新增纯文本 `.txt` 格式；修改默认视图后，已打开的页签会出现「跟随默认视图」按钮。
+- 重启后恢复上次的标签页（issue #112）。
+- RDP 表单支持「兼容旧版服务端」安全策略与键盘接管策略（仅本地 / 聚焦时 / 仅全屏）（issue #364、issue #390）。
+- `jms://` 接管在 macOS / Linux 真正生效，可接管 JumpServer 的 RDP 资产并在打开前补录密码；单条记录改为在内置编辑器里以 JSON 查看（#604）。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.4) 下载桌面端安装包。
+
+---
+
+#### 修复与优化
+
+- PostgreSQL 例程列表不再逐条取定义，大 schema 上打开「函数」节点不再长时间无响应，架构比较仍按需补齐完整定义（issue #33）。
+- 修复 macOS / Linux 上 `jms://` 默认处理器被其他应用占用后开关无效的问题，设置页现在显示当前由谁接管，覆写系统默认处理器前会先弹确认。
+- 修复 AI 对话里正文之后才到达的推理被渲染到正文上方、轮次一直显示「进行中」的问题。
+- 修复首页分组概览跟随连接管理的分组筛选，返回首页后只剩被点开的那一组。
+- 修复手动重连 SSH 时旧画面与回滚内容残留，重连后从干净屏幕开始。
+- 修复测试连接无法应答 keyboard-interactive 密码提示的主机（#598）。
+- 修复 SSH 终端关闭图片上传后没有任何提示，剪贴板图片不会悄悄丢失（issue #529）。
+- 修复后台任务「打开目录」只打开父目录，现在默认选中刚下载的文件（issue #628）。
+- 修复全量产品缺少「导入连接」入口，三产品统一走迁移包导入；修复广播输入面板在浅色应用配深色终端主题下对比度不足。
+- 修复 i18n 文案层级与多余插值参数，界面不再显示原始 key，RDP 密码对话框与接管状态文案一并修正。
+- 修复表设计器批量加列后列数据丢失，列加载完成后回到列表首行。
+- 修复远程文件编辑器保存时「保存成功」与「语法错误」两条通知重叠。
+- 内置 Agent 澄清 `ssh.exec` 的机器边界：它运行在终端所连的跳板机上，无法触达终端里再次登录的主机（#137）。
+- 修复快速打开在 Navop Data 构建下缺少类型导入导致编译失败，并清理测试构建在 `-D warnings` 下的告警。
+
+---
+
+#### What's New
+
+- The remote file protocol now supports SCP over the existing SSH connection: upload, download, directory browsing, rename, permissions and file reads/writes all work, and the connection form lets you pick SFTP or SCP (issue #634).
+- SSH accepts PuTTY `.ppk` private keys directly (v2 / v3, including passphrase-encrypted ones), and the key row gains a "Copy public key" action that yields an `authorized_keys`-ready line (issue #558).
+- SSH supports ProxyCommand with OpenSSH-style `%h` / `%p` / `%%` substitution; it takes precedence over jump hosts and HTTP/SOCKS proxies (issue #540).
+- Batch actions can now change the username, password and icon of selected SSH connections, and the import preview supports select-all plus Shift range selection (issue #62).
+- A new toolbox offers a right-click menu and custom shortcuts.
+- Terminal command history: devices without shell integration can opt into "record typed commands", which confirms a command through echo and never records passwords. Shell history files are imported into the command history library, with `$HISTFILE`, `.sh_history`, `.history` and friends supported (issue #570).
+- A default terminal encoding setting (UTF-8 / GBK / GB18030 / Big5 / Shift_JIS, ...) is applied to new SSH connections and quick connects. The quick-command bar stays visible grouped by category, and pasting an image into a local terminal saves it to a temp directory and pastes the path (issue #345, issue #486).
+- Two-way file dragging: remote files can be dragged onto a local panel to download, or "Download to..." picks a local directory; local files can be dragged out of the window to the system file manager; dropping onto a remote directory row uploads or moves server-side; the terminal sidebar file manager supports drag-to-move (issue #608, issue #320).
+- The remote file editor formats JSON / YAML, points at the syntax error location on save, tolerates JSONC comments and trailing commas, and adds a "Format document" shortcut (issue #621).
+- The table designer supports adding columns in bulk, accepts "name type(length)" lines, and the dialog gains proper confirm/cancel buttons (issue #30 #7).
+- Connection forms can mark an environment, so production databases show a persistent hint in the SQL toolbar; "ask for credentials on connect" collects the username and password when the tab opens (issue #30 #5, issue #39).
+- The SQL editor gains Navicat-style shortcuts: F7 runs the statement at the cursor, run-all / run-current, `ctrl-h` for recently executed SQL, case conversion, and delete / duplicate / swap line (issue #594).
+- Queries can be saved as a file with a chosen directory and name, and the SQL query directory is configurable (issue #112).
+- Column filters accept manually typed values outside the result set, and effective custom filters survive closing and reopening the panel (issue #305).
+- Notes gain a plain-text `.txt` format; after changing the default view, open tabs offer a "Follow default view" button.
+- Tabs from the previous session are restored after a restart (issue #112).
+- The RDP form offers a "legacy server compatible" security policy and a keyboard-grab policy (local only / when focused / fullscreen only) (issue #364, issue #390).
+- `jms://` takeover now actually works on macOS / Linux, handles JumpServer RDP assets with a password prompt, and single records open as JSON in the built-in editor (#604).
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.4) 下载桌面端安装包。
+
+---
+
+#### Fixes and Improvements
+
+- PostgreSQL routine lists no longer fetch each definition, so opening the "Functions" node on a large schema no longer hangs; schema comparison still pulls full definitions on demand (issue #33).
+- Fixed the `jms://` toggle doing nothing on macOS / Linux once another app owned the default handler; settings now show who currently handles each scheme and ask for confirmation before overwriting system defaults.
+- Fixed reasoning that arrives after an answer being rendered above it, and the turn being stuck in "in progress".
+- Fixed the home group overview following the connection manager's group filter, which left only the clicked group visible after returning home.
+- Fixed stale screen content and scrollback surviving a manual SSH reconnect; reconnects now start from a clean screen.
+- Fixed test-connection failing on hosts that put the password behind a keyboard-interactive prompt (#598).
+- Fixed disabling image upload in an SSH terminal giving no feedback, so clipboard images no longer vanish silently (issue #529).
+- Fixed "Open directory" on a background task opening only the parent folder; the downloaded file is now selected (issue #628).
+- Fixed the full product missing the "Import connections" entry so all three products share the migration-package flow, and fixed low contrast in the broadcast input panel with a light app and dark terminal theme.
+- Fixed i18n keys and stray interpolation parameters that surfaced raw keys, including the RDP password dialog and takeover status text.
+- Fixed column data loss after bulk-adding columns in the table designer, which now returns to the first row once loading finishes.
+- Fixed overlapping "saved" and "syntax error" notifications in the remote file editor.
+- The built-in Agent now explains the `ssh.exec` boundary: it runs on the host the terminal is connected to, not on a host logged into from inside that terminal (#137).
+- Fixed a missing type import that broke the Navop Data build in quick open, and cleaned up test-build warnings under `-D warnings`.
+
+## [v0.24.3] - 2026-11-27
+
+#### 更新内容
+
+- 内置 Agent 与 MCP 的工具面在三款产品里按领域收敛：Navop Shell 只列终端、文件与连接相关工具，Navop Data 只列数据库、缓存与连接相关工具，全量 Navop 仍保留全部工具。
+- 用户指南同步至 v0.24：补充监控页、终端 tmux、终端通知与扩展面板停靠等说明。
+
+#### 修复与优化
+
+- 修复 Navop Shell / Navop Data 里内置 Agent 拿不到任何工具的问题：工具注册表此前只在全量产品里初始化。
+- 修复独立产品的 MCP 设置改了不生效：工具暴露、权限模式与服务器模式现在改完立即收敛，权限模式与工具集变化无需重启 App。
+- 补齐独立产品的「临时 / 持久」MCP 模式语义：默认「临时」模式下打开开关会立刻启动本次会话的服务，不再出现开关已打开、服务却从未启动；MCP 状态项显示真实状态而不是一直「已禁用」。
+- 修复 Responses 接口在参数分片时清空工具名、导致带工具的请求发出空名工具调用的问题。
+- 修复编辑已有模型提供商时 API Base 没有回填已保存值的问题。
+- 数据库「当前语句」框线默认关闭，需要时可在设置里打开。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.3) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- The built-in Agent and MCP tool surfaces now follow each product's domain: Navop Shell lists only terminal, file and connection tools, Navop Data only database, cache and connection tools, while the full Navop keeps every tool.
+- The user guide is synced to v0.24 with the monitoring page, terminal tmux, terminal notifications and extension panel docking.
+
+#### Fixes and Improvements
+
+- Fixed the built-in Agent receiving no tools at all in Navop Shell / Navop Data; the tool registry used to be initialized only in the full product.
+- Fixed MCP settings not taking effect in the standalone products: tool exposure, permission mode and server mode now apply immediately, and permission/toolset changes no longer need an app restart.
+- Restored the Temporary / Persistent semantics for the standalone products' MCP server: in the default Temporary mode the toggle now starts the server for the current session instead of leaving it off, and the status item reports the real state instead of always showing "disabled".
+- Fixed the Responses API clearing tool names while splitting parameters, which produced tool calls with empty names.
+- Fixed the API Base field not being prefilled with the saved value when editing an existing provider.
+- The database "current statement" outline is off by default and can be enabled in settings.
+
+## [v0.24.2] - 2026-11-26
+
+#### 更新内容
+
+- 扩展面板可在清单里声明停靠位置（左 / 右 / 底，默认右侧），终端与数据库侧栏都按声明停靠，用户手动拖动后以手动位置优先；数据库侧栏的底部面板占满内容区宽度，高度可拖拽调整。
+- 侧栏「+」直接打开扩展市场并只看复合扩展；新增「服务器日志」复合扩展（底部通栏，按记录 tail / grep 远程日志）与「服务器容器」复合扩展（右侧页签，进程、容器、镜像、卷、网络、Compose 与 Kubernetes）。
+- 终端搜索增加区分大小写、整词、正则三个开关；整词匹配对中文等非 ASCII 文本同样生效，正则模式下不会改写用户写的模式。
+- 应用外壳布局重构：统一外壳配色层次、浮动侧边栏与主页首屏快捷入口和分组概览，首页侧栏品牌区加 logo 并收掉多余留白。
+- 终端、数据库、笔记等资源的侧栏展开状态按资源分别记忆，切回来仍保持原来的开合；笔记页恢复顶部开关。
+- 终端集成 tmux 控制通道与窗格工作流，可在普通终端里按需启用 tmux 工具。
+- SSH：基础认证区直接提供 keyboard-interactive 开关，设置页增加 jms:// 接管开关；升级 russh 0.65.4 与 russh-sftp 4.0.0。
+- 数据库：单条记录支持以 JSON 查看，新增 F5 刷新与 Ctrl+S 保存快捷键。
+- 资源监控改为按连接开启，默认不采集；需要时在连接设置里打开。
+- 生成 SSH 密钥后保留并展示公钥，可随时重新复制。
+
+#### 修复与优化
+
+- macOS 系统通知改走 UNUserNotificationCenter，修复设置页「发送测试通知」点击后完全没有反应的问题。
+- 修复终端主动断开重连时仍复用旧共享 SSH transport 导致重连失败，以及未知主机确认后共享会话重试不正确的问题。
+- nsh 页面（扩展 UI）的本地数据改存到 Navop 数据目录下，可随 Navop 备份、迁移与卸载一起处理，不再散落在系统 Application Support 根目录。
+- 修复数据库 WHERE 与 ORDER BY 过滤条件可以写成多行的问题，现在严格单行。
+- Agent 保留原始工具名并快速终止无效工具调用，减少一次无效请求后的长时间等待。
+- ACP 兜底目录补上 ~/.kimi-code/bin，GUI 里可以直接解析到 kimi。
+- 修复单条记录 JSON 查看图标、外壳侧栏拖动线、高 DPI 下 RDP 光标闪烁等细节问题。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.2) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- Extension panels can now declare a dock placement in their manifest (left / right / bottom, right by default). The terminal and database sidebars follow it on first open, and manual drags take precedence afterwards. The database bottom panel spans the content width and its height can be dragged.
+- The sidebar "+" button opens the extension marketplace filtered to composite extensions. Two new composite extensions ship with this release: Server Logs (bottom panel, tails and greps remote logs per record) and Server Containers (right panel with process, container, image, volume, network, Compose and Kubernetes tabs).
+- Terminal search gains match-case, whole-word and regex toggles. Whole-word matching also works for CJK text, and regex mode never rewrites the pattern you typed.
+- The app shell layout was reworked: unified surface hierarchy, floating sidebar, quick actions and group overview on the home screen, plus a brand logo in the home sidebar header.
+- Sidebar expand state is now remembered per resource (terminal, database, notes, ...) and restored when you switch back; the notes page toggle is back.
+- The terminal integrates a tmux control channel and pane workflow, with tmux tools available on demand in ordinary terminals.
+- SSH: the basic-auth section offers a keyboard-interactive toggle, settings gain a jms:// takeover switch, and russh / russh-sftp were upgraded to 0.65.4 and 4.0.0.
+- Database: single records can be viewed as JSON, with new F5 refresh and Ctrl+S save shortcuts.
+- Resource monitoring is now opt-in per connection and off by default; enable it in the connection settings when needed.
+- After generating an SSH key the public key is kept and shown, ready to copy again at any time.
+
+#### Fixes and Improvements
+
+- macOS notifications now go through UNUserNotificationCenter, fixing the "send test notification" button doing nothing.
+- Fixed reconnects reusing a stale shared SSH transport after an intentional disconnect, and incorrect shared-session retry after accepting an unknown host key.
+- Local data of nsh pages (extension UI) now lives under the Navop data directory, so it is covered by Navop backup, migration and uninstall instead of being scattered across the system Application Support root.
+- Fixed database WHERE and ORDER BY filters accepting multiple lines; they are strictly single-line now.
+- Agents keep the original tool name and fail invalid tool calls fast, avoiding a long wait after one bad request.
+- Added ~/.kimi-code/bin to the ACP fallback directories so kimi resolves from the GUI.
+- Fixed the single-record JSON view icon, the shell sidebar drag line and RDP cursor flicker on high-DPI displays.
+
+## [v0.24.1] - 2026-11-25
+
+#### 更新内容
+
+- 新增「监控」页：为已保存的 SSH 主机建立长连接采样，集中查看 CPU、内存、磁盘分区与网络实时状态，提供资源卡片、趋势图与 5 / 15 / 30 秒刷新间隔；支持搜索主机、重新连接并刷新全部监控，需要时自动应答 keyboard-interactive / TOTP 多轮认证。
+- 终端支持 OSC 9 / OSC 777 通知：CLI 的「需要审批」「已完成」提醒会以标签页提示点呈现，可选择系统通知时机（窗口未聚焦或非当前标签页 / 仅窗口未聚焦 / 总是 / 关闭）、停留时长与提示音，设置页提供「测试系统通知」。
+- 终端系统通知扩展到 macOS 与 Linux：macOS 走系统通知中心并支持提示音，Linux 走 freedesktop D-Bus 通知且点击可跳回触发通知的标签页；设置项按平台能力显示（停留时长 Windows / Linux、提示音 Windows / macOS、点击回跳 Windows / Linux）。
+- 本地终端体验优化：标签标题改为简洁名称（PowerShell、CMD、WSL、Git Bash、Zsh、Bash 等或自定义配置名），悬停显示完整标题与当前工作目录；「快速打开」同时列出本地终端配置与连接并支持搜索；单分屏关闭复用单终端的确认文案。
+- 终端按 xterm DECSET 1004 协议上报焦点变化，全屏 TUI 应用可以感知面板与窗口的焦点切换。
+
+#### 修复与优化
+
+- 首页卡片/列表布局不再丢弃空分组，新建分组后立刻可见；「未分组」桶仍只在确有未分组连接时出现，搜索与筛选下空分组会自动让位。
+- 首页连接列表把 CPU、内存、磁盘压成一行细比例条，上下行网速合并为一行，展示资源的行高从约 80px 降到约 56px，与普通连接行基本齐平。
+- 修复「加载模型」必须先勾选模型的死循环：新建提供商时即使未选模型也能拉取模型列表，保存时仍要求至少选择一个模型。
+- 修复设置页切页或切回主标签后丢失滚动位置与当前选中页的问题。
+- 修复终端侧边栏扩展面板打开后点击同边其它扩展无法切换，以及与内建面板「每边一个」互斥失效的问题。
+- 修复可复用弹窗标题栏被整高视图顶出裁切，Windows 自绘的最小化 / 最大化 / 关闭按钮不再显示不全。
+- 修复主机指纹变更后重试仍复用共享会话池旧槽位、导致重连失败的问题。
+- 修复非 macOS 下终端 Ctrl+C 可能被外层复制动作吞掉：有选区时复制并清选区，无选区时正常发送中断信号，Ctrl+Shift+C 始终只复制。
+- 修复终端长按可打印键弹出 macOS 重音候选框，长按重复输入不再被打断。
+- 修复表设计器只回填表注释的问题：新增列默认继承表的字符集与排序规则，ADD COLUMN 会显式带上 CHARACTER SET / COLLATE。
+- 修复 Windows 终端弹出控制台窗口、以及误加载外部 conpty.dll 导致的闪窗。
+- 修复高 DPI（如 175%）下 Windows 原生 RDP 会话光标来回闪烁、难以拖动调整窗口大小的问题。
+- 修复终端文本中的 URL 与 UNC 路径被 FilePathAddon 当作本地文件探测的问题，避免多余的文件路径解析与跳转。
+- 修复固定首页标签悬停时弹出空白 tooltip。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.1) 下载桌面端安装包。
+
+---
+
+#### What's New
+
+- New Monitor page: long-lived sampling sessions for saved SSH hosts show live CPU, memory, disk partitions and network status through resource cards and trend charts at 5 / 15 / 30 second intervals. Search hosts, reconnect and refresh every monitor, and answer keyboard-interactive / TOTP multi-round authentication automatically when needed.
+- Terminal OSC 9 / OSC 777 notifications: approvals and completion alerts from CLI tools appear as a tab indicator. Choose when system notifications fire (unfocused window or another tab / unfocused window only / always / off), plus duration and sound, with a test button in Settings.
+- System notifications now cover macOS and Linux: macOS uses the notification center with sound support, Linux uses freedesktop D-Bus notifications and clicking one returns to its tab. Options follow each platform's capabilities (duration on Windows / Linux, sound on Windows / macOS, click-to-open on Windows / Linux).
+- Local terminal improvements: tab titles use concise names (PowerShell, CMD, WSL, Git Bash, Zsh, Bash and custom profiles) and show the full title plus working directory on hover. Quick Open lists local terminal profiles alongside connections with search, and closing a single split uses the single-terminal confirmation text.
+- The terminal reports focus changes per xterm DECSET 1004, so full-screen TUI apps can tell when the panel or window gains or loses focus.
+
+#### Fixes and Improvements
+
+- Home card and list layouts no longer drop empty groups, so a new group appears immediately. The ungrouped bucket still only shows when it has connections, and empty groups step aside while searching or filtering.
+- Home connection rows collapse CPU, memory and disk into single-line bars and merge up/down network speed into one row, cutting resource rows from about 80px to about 56px so they match regular rows.
+- Fixed the "Load models" dead loop that required a model to be selected first: a new provider can fetch its model list before any model is checked, while saving still requires at least one.
+- Fixed the settings page losing its scroll position and selected page after switching pages or returning to the main tab.
+- Fixed terminal sidebar extension panels not switching when clicking another extension on the same side, and fixed the one-panel-per-side exclusion with built-in panels.
+- Fixed reusable popup title bars being pushed out and clipped by full-height content, which hid the Windows-drawn minimize, maximize and close buttons.
+- Fixed reconnects after a host key change reusing a stale shared-session slot and failing.
+- Fixed Ctrl+C on non-macOS terminals being swallowed by the outer copy action: it copies and clears the selection when one exists, sends an interrupt otherwise, and Ctrl+Shift+C always only copies.
+- Fixed long-pressing printable keys on macOS opening the accent popup instead of repeating input in the terminal.
+- Fixed the table designer only restoring the table comment: new columns now inherit the table's character set and collation, and ADD COLUMN emits CHARACTER SET / COLLATE explicitly.
+- Fixed Windows terminals flashing a console window and accidentally loading an external conpty.dll.
+- Fixed cursor flicker and resize grip problems in native Windows RDP sessions at high DPI such as 175%.
+- Fixed URLs and UNC paths in terminal text being probed as local files by FilePathAddon, avoiding needless file path resolution and navigation.
+- Fixed the pinned home tab showing an empty tooltip on hover.
+
+## [v0.24.0] - 2026-11-22
+
+#### 更新内容
+
+- 终端侧边栏设置改为会话级：字号、主题等 20 项只作用于当前会话，不再改写全局配置；底部新增「恢复全局默认」，悬浮工具条与自动会话日志迁入设置页。
+- 设置中心按领域重组为 12 页（通用、数据库、终端、SSH、SFTP、AI、Agent、MCP、同步、账户、快捷键、关于），文件传输、远程编辑器、ssh:// 与 sftp:// 入口归入对应页面；终端与数据库共用「内置 + 自定义 + 系统已装」的等宽字体列表。
+- 终端命令栏折叠时直接展示置顶快捷指令；会话录制入口迁到每个终端面板右上角的工具条，并新增显示开关；搜索入口收口到右上角工具栏与右键菜单；窗口透明度会同步到终端背景；中键粘贴支持图片。
+- SSH 表单把「直连 / 跳板机 / 堡垒机直连」提到基础信息顶部作为单选，堡垒机直连不再重复填写地址与认证，只需补充资产 ID 与登录账号。
+- 新增堡垒机直连（BastionDirect）模式：按 user#account#asset 直连 JumpServer / Koko，由堡垒机代理终端、SFTP 与 exec，不再依赖被策略禁止的 direct-tcpip 端口转发；direct-tcpip 被拒时会补充服务器返回的真实原因。
+- 跳板机体系补齐 MFA / OTP：跳板 SFTP 支持 keyboard-interactive 二次认证，SFTP 主连接、端点与传输连接池都会弹出交互认证；终端共享会话与数据库、Redis、MongoDB 隧道会继承跳板机与代理配置。
+- 新增 ssh:// 与 sftp:// 深链接（默认关闭，可在设置中启用），以及 jms:// 深链接：网页里点击 JumpServer 资产的「连接」可直接唤起 Navop，一次性 token 只用于本次会话，不落库、不写日志；macOS、Windows、Linux 均完成系统协议注册。
+- 凭据与密钥：私钥路径支持选择文件与拖拽；钥匙串条目缺少用户名时回退到连接保存的用户名；生成密钥支持 Ed25519、ECDSA P-256 / P-384、RSA 3072。
+- 首页资源信息增强：列表展示 SSH 上下行网速，并把 CPU、内存、磁盘与系统信息收口到列表；卡片、列表、树形按布局展示远端资源；默认连接布局改为全局导航；批量模式支持按住左键划过连接连续选中。
+- 文件传输新增「默认本地文件夹」设置；遇到同名冲突时，冲突弹窗默认推荐「文件夹合并 / 文件覆盖」，并在提示框中说明合并与覆盖的差别，文件夹选择覆盖仍需二次确认。
+- 标签页支持配置双击动作（无 / 复制 / 重命名 / 关闭）；连接导入协议新增 keybinding 记录类型；导入的 SSH 连接在用户名或密码为空时自动提示登录。
+- 笔记可在设置中选择默认视图（所见即所得 / Markdown 源码），单篇笔记仍可随时切换。
+- AI 供应商新增「接口协议」选择：可在 /chat/completions 与 /responses 之间切换，兼容豆包等只在 Response API 上可用的服务；粘贴完整的 /chat/completions 地址不会再被二次拼接。
+- 扩展贡献的连接类型接入「新建连接」向导；工具箱不再为贡献面板的扩展重复显示空 app；复合扩展统一使用 manifest 名称展示。
+
+#### 修复与优化
+
+- 修复默认供应商是无 Key 的本机 OpenAI 兼容网关（如 magpie、LM Studio、llama.cpp）时，AI 工作台整块只显示「API key required for OpenAI Compatible」：OpenAI 兼容供应商现在允许留空 Key（仍要求 API Base），构建工作台时会跳过不可用的供应商并保留其余模型，全部不可用时回退到未配置聊天壳。
+- AI 历史任务现在按 SSH 资源记录所属主机，恢复会话后仍能辨认原主机；@ 列表不再重复追加工作区文件。
+- 修复堡垒机直连共享会话在 GPUI executor 上直接等待 Tokio 任务导致的 panic，以及「连接时输入密码」只注入目标主机、运行时密码到不了堡垒机认证的问题。
+- 修复受限会话（堡垒机文件根目录）下跟随终端目录反复报错：只在跟随本身失败时停用跟随并退回根目录，用户手动进入的目录出错仍按原逻辑回退。
+- SFTP 目录枚举增加 30 秒超时；堡垒机直连访问受限根目录之外的路径时，提示改为说明「只开放受限 SFTP 根目录」而不是文件不存在；遇到盘符形态的合法文件名（如 c:）不再让整个目录读取失败，非法条目改为跳过并记录日志。
+- 修复首页资源采集在 GPUI 后台线程调用 SSH 建连、因缺少 Tokio reactor 导致应用崩溃的问题。
+- 修复 Windows 原生 RDP 会话中 Navop 每帧重置光标、与 ActiveX 控件互相覆盖，导致远端窗口边框光标来回跳动、难以拖动调整大小。
+- 修复 one-ui 单元格编辑时文字横向跳动，以及数据表选中行高亮丢失。
+- 剪贴板图片统一转为 PNG 后再上传，macOS 截图等 TIFF 格式可正常粘贴到终端与 SFTP。
+- 回滚固定三列导航壳，恢复原有可折叠导航布局。
+- 补齐 SFTP keyboard-interactive 取消提示的中英繁文案；本地目录初始化在全局设置缺失时回退家目录。
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.24.0) 下载桌面端安装包。
+
+#### What's New
+
+- Terminal sidebar settings are now session-scoped: font size, theme and 18 other options only affect the current session instead of rewriting global configuration. A "Restore global defaults" action sits at the bottom, and the floating toolbar and automatic session log moved into Settings.
+- Settings is reorganized into 12 domain pages (General, Database, Terminal, SSH, SFTP, AI, Agent, MCP, Sync, Account, Shortcuts, About). File transfer, remote editor, ssh:// and sftp:// entries live on their related pages, and Terminal and Database share one monospace font list covering built-in, custom and installed fonts.
+- The collapsed terminal command bar now shows pinned quick commands. Session recording moved to each terminal pane's top-right toolbar with its own toggle, search moved to the toolbar and context menu, window transparency is applied to the terminal background, and middle-click paste now handles images.
+- The SSH form now puts Direct / Jump host / Bastion direct at the top of Basic information as a single choice. Bastion direct no longer asks you to re-enter the address and credentials; only the asset ID and login account are needed.
+- New Bastion direct (BastionDirect) mode connects to JumpServer / Koko with user#account#asset and lets the bastion proxy terminal, SFTP and exec, so it no longer depends on direct-tcpip forwarding that policies often reject. When direct-tcpip is rejected, the server's real reason is included.
+- Jump host support now covers MFA / OTP: jump SFTP supports keyboard-interactive second-factor authentication, and the main SFTP connection, endpoints and transfer pool all prompt for it. Shared terminal sessions and database, Redis and MongoDB tunnels inherit jump host and proxy settings.
+- New ssh:// and sftp:// deep links (off by default, enable them in Settings) and jms:// deep links: clicking Connect on a JumpServer asset in the browser opens Navop directly. The one-time token is used only for that session and is never stored or logged. macOS, Windows and Linux all register the schemes.
+- Credentials and keys: private key paths can be picked or dragged in, keychain entries without a username fall back to the connection's saved username, and key generation supports Ed25519, ECDSA P-256 / P-384 and RSA 3072.
+- Home shows more resource information: the list includes SSH upload/download speed and consolidates CPU, memory, disk and system details. Cards, list and tree views show remote resources according to the layout, the default connection layout is now global navigation, and batch mode supports click-and-drag selection.
+- File transfer gains a default local folder setting. The conflict prompt now recommends merging folders and overwriting files by default, with an explanation of the difference; overwriting a folder still asks for confirmation.
+- Tabs support a configurable double-click action (none / duplicate / rename / close). The connection-import protocol accepts keybinding records, and imported SSH connections prompt for a missing username or password.
+- Notes can default to either the WYSIWYG or Markdown source view in Settings, and each note can still switch at any time.
+- AI providers gain an API mode choice between /chat/completions and /responses, covering services such as Doubao that only work with the Response API. Pasting a full /chat/completions URL no longer appends the path twice.
+- Connection kinds contributed by extensions now appear in the New Connection wizard, the toolbox no longer lists empty apps for contributed panels, and composite extensions use their manifest name.
+
+#### Fixes and Improvements
+
+- Fixed the AI workbench showing only "API key required for OpenAI Compatible" when the default provider is a keyless local OpenAI-compatible gateway such as magpie, LM Studio or llama.cpp. OpenAI-compatible providers may now leave the key empty (an API base is still required), unusable providers are skipped while the remaining models stay available, and the chat shell falls back to its unconfigured state when none work.
+- AI history now records which SSH host a task belongs to, so a restored session still shows its host, and the @ list no longer appends workspace files repeatedly.
+- Fixed a panic when a shared Bastion direct session awaited a Tokio task on the GPUI executor, and fixed runtime-entered passwords not reaching the bastion authentication in that mode.
+- Fixed repeated errors when following the terminal directory in a restricted session (such as a bastion file root). Following is now disabled and the panel returns to the root only when following itself fails; manually opened directories keep the original fallback.
+- SFTP directory listing now times out after 30 seconds. On Bastion direct, paths outside the allowed root explain that only a restricted SFTP root is available instead of claiming the file does not exist. Legal drive-letter names such as c: no longer break the whole directory listing, and invalid entries are skipped and logged.
+- Fixed a crash when home resource collection called SSH connection setup from a GPUI background thread without a Tokio reactor.
+- Fixed Navop resetting the cursor every frame in native Windows RDP sessions, fighting the ActiveX control and making window borders hard to resize.
+- Fixed text shifting horizontally while editing one-ui cells and restored selected-row highlighting in data tables.
+- Clipboard images are normalized to PNG before upload, so macOS TIFF screenshots paste correctly into terminals and SFTP.
+- Reverted the fixed three-column navigation shell and restored the previous collapsible navigation layout.
+- Added missing Simplified Chinese, English and Traditional Chinese text for the SFTP keyboard-interactive cancel prompt, and local directory initialization now falls back to the home directory when global settings are missing.
+
+## [v0.23.4] - 2026-11-18
+
+本版本把连接迁移包升级为密码保护格式，并补齐文件面板的隐藏文件入口与一批 SSH、构建侧修复。
+
+#### 更新内容
+
+- 导出连接迁移包改为密码保护：导出时设置并确认密码，连接密码、私钥、私钥口令以及被连接引用的钥匙串条目会用 AES-256-GCM + Argon2id 加密后写进包内独立的 `encrypted_credentials`；包里的主机、端口等配置仍保持可读，便于查看与排重。
+- 迁移包格式升级到 v3，导入时必须输入导出时设置的同一密码。解密在任何写库之前完成，密码错误或包损坏会让整包导入失败，不会留下「连接建好了但没密码」的半成品；导入端还会按密文里的钥匙串条目重建本地条目并重映射 `credential_reference`，跨设备迁移后密码、私钥、su/sudo 期望可以直接使用。
+- 全量产品的 `one-hub.db` 支持用源环境主密钥解密直读，迁移前不必手动导出成 JSON。
+- SFTP 左右两侧工具栏新增隐藏文件开关（眼睛图标），工作区侧栏的文件管理器也补上同一入口，与文件行右键菜单共用同一份状态。
+- 空白目录现在直接提供右键菜单，新建文件 / 文件夹不必再回到工具栏。
+- 自定义 AI 提供商的「API 基础地址」现在同时接受 API 根地址与完整的 `/chat/completions` 地址：填写完整地址（例如火山方舟的 `https://ark.cn-beijing.volces.com/api/v3/chat/completions`）不再被二次拼接路径，设置页的帮助文案与占位提示也补充了豆包根地址示例。
+- 模型供应商设置重构为左侧提供商列表 + 右侧详情页：选个预设即可自动填好接口地址与默认值，支持搜索，热门 / 国内 / 本地分组展示。
+- 供应商详情页支持批量操作与更多配置：模型列表加载后可全选 / 反选，新增自定义请求头与按提供商独立的代理地址（留空跟随全局代理）。
+- AI 思考级别（reasoning effort）可配置：每个提供商可设默认思考级别（自动 / 关闭 / 低 / 中 / 高），不支持的提供商自动忽略，聊天中仍可随时切换；设置页模型下拉支持搜索。
+- 标签栏右上角新增 GitHub 仓库入口。
+
+#### 修复与优化
+
+- su / sudo 提权密码自动填入改为默认关闭：只有用户在 SSH 表单里手动勾选才会自动应答，降低密码被远端伪造提示套走的风险；已保存的连接升级后需要重新勾选一次，密码被拒后本次会话停止自动填写。
+- SSH 私钥加载失败不再只显示 russh 的 `SshKey: cryptographic error`，改为给出可操作提示：检查私钥内容是否完整、口令是否正确，以及格式是否在支持范围（OpenSSH、RSA、EC、PKCS#8、PPK）。
+- 修复 GPUI Fast 圆角裁剪导致页签和卡片内容丢失：撤销 v0.23.2 引入的临时 workaround，改为把 gpui-fast 0.1.14 快照刷新到上游修复版本，页签与卡片恢复完整显示。
+- 修复构建失败：quickjs-jit-sys 自带的 C 源码需要 C99 声明，`.cargo/config.toml` 现在默认带上 `-std=gnu99`。
+- 扩展市场自动镜像的回退顺序改为 R2 → CNB → GitHub，与更新侧保持一致，国内用户不再需要等 R2 与 GitHub 依次超时后才轮到 CNB。
+- 修复自定义 AI 请求头导致部分服务商拒绝请求的问题：此前配置的 `Content-Type` 会与 JSON 编码器自动添加的重复，现在统一去重合并，SSE 流式请求的 `Accept` / `Cache-Control` / `Connection` 头同样不再重复。
+- 非 macOS 平台「关闭当前标签页」补上 `Ctrl+F4` 默认快捷键（保留 `Alt+Shift+W`），与桌面应用惯例对齐。
+- 修复发消息后侧栏 AI 面板自动收起：数据库 / Redis / MongoDB 侧栏此前把所有面板事件都当成关闭处理，现在只认 Close 事件。
+- 未配置任何 AI 供应商时不再白屏：聊天壳与 ACP Agent 功能保留，并提示前往设置添加供应商。
+- 修复粘贴的主机地址夹带 NUL 等不可见控制字符导致「测试连接」报 `unexpected NUL byte`：保存与读取连接时自动清洗，已落库的脏记录无需重建。
+- AI 工作台审阅基线按会话隔离：新开会话不再把上一个会话（甚至几天前）的现场误报成「本轮改动」弹出审阅面板，重启后同一会话仍可续接 diff。
+
+#### What's New
+
+- Exporting a connection bundle is now password-protected: you set and confirm a password on export, and connection passwords, private keys, key passphrases and referenced keychain entries are encrypted with AES-256-GCM + Argon2id into a separate `encrypted_credentials` block. Hosts, ports and other settings stay readable for inspection and de-duplication.
+- The bundle format is now v3 and importing requires the same password. Decryption happens before anything is written, so a wrong password or a damaged bundle fails the whole import instead of leaving connections without credentials; keychain entries carried in the bundle are recreated on the target machine and `credential_reference` is remapped, so passwords, keys and su/sudo expectations work right after a cross-device migration.
+- The full product can read `one-hub.db` directly with the source master key, so migrating no longer needs a manual JSON export first.
+- Both SFTP toolbars (local and remote) gained a hidden-files toggle, and the workspace sidebar file manager exposes the same control, sharing state with the file row context menu.
+- Empty directories now offer a context menu, so creating files or folders no longer requires going back to the toolbar.
+- The "API base URL" of a custom AI provider now accepts both the API root and a complete `/chat/completions` URL: pasting the full endpoint (for example Volcano Ark's `https://ark.cn-beijing.volces.com/api/v3/chat/completions`) no longer appends the path a second time, and the settings help text and placeholder now include a Doubao root-URL example.
+- The model provider settings were rebuilt as a left provider list plus a right detail page: pick a preset and the endpoint and defaults are filled in, with search and Popular / China / Local groupings.
+- The provider detail page gains batch operations and more configuration: loaded model lists can be checked/inverted in bulk, plus custom request headers and a per-provider proxy URL (empty follows the global proxy).
+- AI reasoning effort is now configurable: each provider can set a default level (auto / off / low / medium / high); providers without native support ignore it, and it can still be switched per chat. The model dropdown in Settings is searchable.
+- The tab bar's top-right corner gained an entry pointing at the GitHub repository.
+
+#### Fixes and Improvements
+
+- su/sudo password auto-fill now defaults to off: it only answers when you tick the option in the SSH form, reducing the risk of a spoofed remote prompt harvesting the password. Saved connections need the box ticked once after upgrading, and auto-fill stops for the session after a rejected password.
+- A failed SSH private key load no longer surfaces only russh's `SshKey: cryptographic error`; it now explains what to check — key content completeness, passphrase, and supported formats (OpenSSH, RSA, EC, PKCS#8, PPK).
+- Fixed GPUI Fast rounded clipping losing tab and card content: the temporary workaround from v0.23.2 is reverted and the gpui-fast 0.1.14 snapshot is refreshed to the upstream fix, so tabs and cards render fully again.
+- Fixed build failures caused by quickjs-jit-sys bundling C sources that need C99 declarations: `.cargo/config.toml` now defaults `CFLAGS` to `-std=gnu99`.
+- Extension marketplace auto-mirror fallback is now R2 → CNB → GitHub, matching the update path, so users in China no longer wait for R2 and GitHub to time out before CNB is tried.
+- Fixed custom AI request headers being rejected by some providers: a configured `Content-Type` used to duplicate the one the JSON encoder adds automatically. Headers are now merged and deduplicated, and the `Accept` / `Cache-Control` / `Connection` headers of SSE streaming requests are no longer duplicated either.
+- "Close active tab" on non-macOS platforms now has `Ctrl+F4` as an additional default shortcut (`Alt+Shift+W` kept), aligning with desktop conventions.
+- Fixed the sidebar AI panel collapsing right after you sent a message: the database / Redis / MongoDB sidebars treated every panel event as a close; they now only react to Close.
+- No more blank chat when no AI provider is configured: the chat shell and ACP agents stay available, with a hint to open Settings and add one.
+- Fixed "Test connection" failing with `unexpected NUL byte` when a pasted host address carried NUL or other invisible control characters: hosts are sanitized on save and read, so existing dirty records need no re-creation.
+- AI workbench review baselines are now per session: a fresh session no longer reports the previous session's (even days-old) state as "changes this turn" and pops the review panel, while a restarted session still resumes its diff.
+
+国内下载：如果 GitHub 下载较慢，可从 [CNB 镜像](https://cnb.cool/navop-dev/navop/-/releases/tag/v0.23.4) 下载桌面端安装包。
+
 ## [v0.23.3] - 2026-11-16
 
 本版本把扩展机制升级为「多界面 + 宿主能力面」：扩展不再只是标签页，还能出现在终端侧边栏、数据库侧边栏和数据库右键菜单里，并通过 `nativeModule("navop")` 使用数据库、终端、UI 与导航能力。

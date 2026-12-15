@@ -1,6 +1,6 @@
 use crate::cloud_sync::{GlobalCloudUser, UserInfo};
 use crate::sidebar_contribution::SidebarPlacement;
-use crate::storage::get_config_dir;
+use crate::storage::{StoredTerminalEncoding, get_config_dir};
 use crate::utils::auto_save_config::AutoSaveConfig;
 use agent_runtime::{
     DEFAULT_AGENT_MAX_ITERATIONS, MAX_AGENT_MAX_ITERATIONS, MIN_AGENT_MAX_ITERATIONS,
@@ -9,7 +9,7 @@ use gpui::http_client::Url;
 use gpui::{App, Font, FontFallbacks, Global, font, px};
 use gpui_component::{Theme, ThemeMode};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tracing::{error, info};
@@ -27,7 +27,8 @@ pub use locale::{
     LOCALE_EN, LOCALE_SYSTEM, LOCALE_ZH_CN, LOCALE_ZH_HK, effective_locale_for_setting,
 };
 pub use remote_file_editor::{
-    RemoteFileEditorOverride, RemoteFileEditorUserSettings, RemoteFileOpenMode,
+    BuiltInEditorPresentation, RemoteFileEditorOverride, RemoteFileEditorUserSettings,
+    RemoteFileOpenMode,
 };
 
 // ============================================================================
@@ -124,13 +125,71 @@ pub enum MasterKeyStorage {
     LocalFile,
 }
 
+/// 应用外壳与连接管理视图是两个独立维度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HomeConnectionLayout {
+pub enum AppLayout {
+    #[default]
+    GlobalNavigation,
+    HomeNavigation,
+}
+
+/// 界面密度只调整几何间距，不改变字体大小。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceDensity {
+    Compact,
+    #[default]
+    Normal,
+    Comfortable,
+}
+
+/// 仅影响连接管理页；Tree 仅在 HomeNavigation 下使用独立资源栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionManagementView {
     #[default]
     Card,
     List,
     Tree,
+}
+
+fn legacy_management_view() -> ConnectionManagementView {
+    ConnectionManagementView::Card
+}
+
+fn default_resource_widths() -> std::collections::HashMap<String, f32> {
+    [
+        ("connections".to_owned(), 260.0),
+        ("settings.categories".to_owned(), 220.0),
+        ("notes.directory".to_owned(), 260.0),
+        ("ai.sessions".to_owned(), 260.0),
+        ("db.objects".to_owned(), 260.0),
+        ("redis.keys".to_owned(), 260.0),
+        ("mongo.collections".to_owned(), 260.0),
+    ]
+    .into_iter()
+    .collect()
+}
+
+impl From<HomeConnectionLayout> for ConnectionManagementView {
+    fn from(value: HomeConnectionLayout) -> Self {
+        match value {
+            HomeConnectionLayout::List => Self::List,
+            HomeConnectionLayout::Tree => Self::Tree,
+            HomeConnectionLayout::Card | HomeConnectionLayout::Navigation => Self::Card,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeConnectionLayout {
+    Card,
+    List,
+    Tree,
+    /// 全局导航是默认布局：左侧固定连接树，右侧主页功能入口（issue #560）。
+    #[default]
     Navigation,
 }
 
@@ -152,6 +211,34 @@ pub enum SqlIndentStyle {
     TwoSpaces,
     FourSpaces,
     Tabs,
+}
+
+/// 笔记 Markdown 首次打开时的默认视图（#132）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownDefaultViewMode {
+    /// 所见即所得：直接在渲染结果上编辑。
+    #[default]
+    Wysiwyg,
+    /// 源码：纯文本 Markdown 编辑。
+    Source,
+}
+
+impl MarkdownDefaultViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wysiwyg => "wysiwyg",
+            Self::Source => "source",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "wysiwyg" | "rendered" => Some(Self::Wysiwyg),
+            "source" => Some(Self::Source),
+            _ => None,
+        }
+    }
 }
 
 /// SQL 美化 / 压缩相关的用户设置
@@ -784,6 +871,25 @@ impl AiChatSettings {
             .map(String::as_str)
     }
 
+    /// 找出**已经挂在某条内置会话上**的协议会话 id。
+    ///
+    /// 「打开历史会话」要判断这条是不是已经有一条本地会话指向它：是就切过去，
+    /// 不是才另开一条新会话。`agent_id` 参与匹配：同一个协议 id 在不同 agent 下
+    /// 互不相干。
+    pub fn local_session_for_acp_session(
+        &self,
+        agent_id: &str,
+        acp_session_id: &str,
+    ) -> Option<&str> {
+        if agent_id.is_empty() || acp_session_id.is_empty() {
+            return None;
+        }
+        self.acp_sessions.iter().find_map(|(uid, agents)| {
+            (agents.get(agent_id).map(String::as_str) == Some(acp_session_id))
+                .then_some(uid.as_str())
+        })
+    }
+
     /// 记录一个工作区：去重、置顶、限长，并同步 `last_workspace_root`。
     pub fn remember_workspace_root(&mut self, root: &std::path::Path) {
         let root = root.to_path_buf();
@@ -1186,6 +1292,98 @@ impl CloseButtonBehavior {
     }
 }
 
+<#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabDoubleClickAction {
+    #[default]
+    None,
+    DuplicateTab,
+    RenameTab,
+    CloseTab,
+}
+
+impl TabDoubleClickAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TabDoubleClickAction::None => "none",
+            TabDoubleClickAction::DuplicateTab => "duplicate_tab",
+            TabDoubleClickAction::RenameTab => "rename_tab",
+            TabDoubleClickAction::CloseTab => "close_tab",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value {
+            "duplicate_tab" => TabDoubleClickAction::DuplicateTab,
+            "rename_tab" => TabDoubleClickAction::RenameTab,
+            "close_tab" => TabDoubleClickAction::CloseTab,
+            _ => TabDoubleClickAction::None,
+        }
+    }
+}
+
+/// 终端桌面通知（OSC 9 / OSC 777，如 CLI 工具的审批与完成提示）的系统弹窗策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalDesktopNotificationMode {
+    /// 仅当 Navop 窗口不在前台，或通知来自非当前活动标签页时弹出系统通知（默认）。
+    #[default]
+    UnfocusedOrInactiveTab,
+    /// 仅当 Navop 主窗口不在前台（失焦 / 最小化 / 隐藏到托盘）时弹出系统通知。
+    UnfocusedWindowOnly,
+    /// 总是弹出系统通知（即使当前正在查看该标签页）。
+    Always,
+    /// 关闭系统桌面通知（仅保留标签页状态点与悬停详情）。
+    Off,
+}
+
+impl TerminalDesktopNotificationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UnfocusedOrInactiveTab => "unfocused_or_inactive_tab",
+            Self::UnfocusedWindowOnly => "unfocused_window_only",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value {
+            "unfocused_window_only" => Self::UnfocusedWindowOnly,
+            "always" => Self::Always,
+            "off" => Self::Off,
+            _ => Self::UnfocusedOrInactiveTab,
+        }
+    }
+}
+
+/// 终端桌面通知在系统提示框中的停留时长。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalDesktopNotificationDuration {
+    /// 较长停留（约 25 秒，对应 Windows Toast `duration="long"`，默认）。
+    #[default]
+    Long,
+    /// 短暂提示（约 5 秒，对应 Windows Toast `duration="short"`）。
+    Short,
+}
+
+impl TerminalDesktopNotificationDuration {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Long => "long",
+            Self::Short => "short",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value {
+            "short" => Self::Short,
+            _ => Self::Long,
+        }
+    }
+}
+
 /// 检查更新时优先使用的镜像源。
 ///
 /// 选中的源只是「排在第一位」，不是「只用它」：连不上或清单缺失时仍会按内置顺序
@@ -1282,6 +1480,8 @@ pub struct AppSettings {
     pub main_window_state: Option<MainWindowState>,
     #[serde(default)]
     pub close_button_behavior: CloseButtonBehavior,
+    #[serde(default)]
+    pub tab_double_click_action: TabDoubleClickAction,
     #[serde(default = "default_locale")]
     pub locale: String,
     #[serde(default = "default_theme_mode")]
@@ -1318,11 +1518,22 @@ pub struct AppSettings {
     /// SQL 编辑器鼠标 hover 是否显示对象详情（需停留约 0.6s）。
     #[serde(default = "default_sql_editor_hover_enabled")]
     pub sql_editor_hover_enabled: bool,
+    /// SQL 编辑器是否给光标所在语句描一圈 1px 边框（#589）。
+    ///
+    /// 默认关闭：gpui-kit 的 Frame 样式会把语句逐行文字的实际左右边界连成
+    /// 一条闭合折线，多行 SQL 每行宽度参差时就变成阶梯状碎片，压住文字、
+    /// 挡住光标；`#` 又只在 MySQL 方言下算注释，别的连接里 `####` 分段行会
+    /// 被并进语句，一框就是一大片。需要时可在设置里单独打开。
+    #[serde(default)]
+    pub sql_editor_statement_frame_enabled: bool,
     #[serde(default = "default_monospace_font_family")]
     pub table_preview_font_family: String,
     /// Markdown 编辑器代码字体（行内代码、代码块、表格内代码）。
     #[serde(default = "default_monospace_font_family")]
     pub markdown_code_font_family: String,
+    /// 笔记 Markdown 首次打开时的默认视图（#132）。
+    #[serde(default)]
+    pub notes_markdown_default_view_mode: MarkdownDefaultViewMode,
     #[serde(default = "default_monospace_font_family")]
     pub terminal_font_family: String,
     #[serde(
@@ -1333,6 +1544,9 @@ pub struct AppSettings {
     pub custom_fonts: Vec<CustomFont>,
     #[serde(default = "default_terminal_font_size")]
     pub terminal_font_size: f64,
+    /// 终端行高相对字号的倍率，1.0 为紧凑，1.4 为默认值。
+    #[serde(default = "default_terminal_line_height_scale")]
+    pub terminal_line_height_scale: f32,
     #[serde(default = "default_terminal_scrollback_lines")]
     pub terminal_scrollback_lines: usize,
     #[serde(default = "default_true")]
@@ -1341,6 +1555,15 @@ pub struct AppSettings {
     pub terminal_enable_autocomplete: bool,
     #[serde(default = "default_true")]
     pub terminal_show_suggestion_popup: bool,
+    /// 是否在终端面板右上角显示包含分屏与录制按钮的悬浮工具条。
+    #[serde(default = "default_true")]
+    pub terminal_show_pane_toolbar: bool,
+    /// 左右分屏时左侧窗格的默认占比百分比（10..=90，默认 50 表示 5:5 对等，30 表示 3:7）。
+    #[serde(default = "default_terminal_split_ratio")]
+    pub terminal_horizontal_split_ratio: u8,
+    /// 上下分屏时上方窗格的默认占比百分比（10..=90，默认 50 表示 5:5 对等，30 表示 3:7）。
+    #[serde(default = "default_terminal_split_ratio")]
+    pub terminal_vertical_split_ratio: u8,
     /// 命令提示 / cd 补全 / 历史搜索下拉弹层的背景不透明度。
     ///
     /// 弹层背景画在终端内容之上，下层文字以 (1 - α) 的权重透进弹层：0.72
@@ -1361,6 +1584,15 @@ pub struct AppSettings {
     pub terminal_theme: String,
     #[serde(default)]
     pub terminal_cursor_blink: bool,
+    /// 新建 SSH 连接与快速连接（`ssh user@host`）默认使用的终端编码（issue #345）
+    #[serde(default)]
+    pub terminal_default_encoding: StoredTerminalEncoding,
+    /// 是否把用户键入的命令记入终端命令历史（issue #570）。
+    ///
+    /// 没有 shell 集成的设备（堡垒机、网络设备）上，命令历史面板只能靠键入内容补齐；
+    /// 默认关闭，开启后键入的明文命令（**包括在密码提示处输入的内容**）都会入库。
+    #[serde(default)]
+    pub terminal_record_typed_history: bool,
     #[serde(default = "default_true")]
     pub terminal_confirm_multiline_paste: bool,
     #[serde(default = "default_true")]
@@ -1376,6 +1608,15 @@ pub struct AppSettings {
     /// 终端左边距展示行号
     #[serde(default)]
     pub terminal_show_line_numbers: bool,
+    /// 终端桌面通知（OSC 9 / OSC 777）的系统弹窗触发策略
+    #[serde(default)]
+    pub terminal_desktop_notification_mode: TerminalDesktopNotificationMode,
+    /// 终端桌面通知的停留时长（较长停留 / 短暂提示）
+    #[serde(default)]
+    pub terminal_desktop_notification_duration: TerminalDesktopNotificationDuration,
+    /// 终端桌面通知弹出时是否播放系统提示音
+    #[serde(default = "default_true")]
+    pub terminal_desktop_notification_sound: bool,
     /// 终端侧栏各工具面板的停靠位置。
     ///
     /// 键是 `SidebarPanel::local_id()`（如 `terminal.ai-chat`），值是左 / 右 / 底。
@@ -1383,10 +1624,19 @@ pub struct AppSettings {
     /// 没有记录的面板保持默认右侧。
     #[serde(default)]
     pub terminal_tool_panel_placements: BTreeMap<String, SidebarPlacement>,
+    /// 是否启用 tmux 控制通道集成；受连接的禁用 Shell Integration 设置约束。
+    #[serde(default = "default_true")]
+    pub terminal_tmux_integration: bool,
+    /// 自定义 tmux socket 路径；空值表示使用 tmux 默认 socket。
+    #[serde(default)]
+    pub terminal_tmux_socket: String,
     #[serde(default)]
     pub local_terminal_profile: LocalTerminalProfileSettings,
     #[serde(default)]
     pub log_file_path: String,
+    /// SQL 查询目录的根（issue #112 第 3 点）；留空使用配置目录下的 `queries`。
+    #[serde(default)]
+    pub sql_queries_dir: String,
     /// 日志级别（见 [`LogLevel`]）；空值/旧配置一律按 `info`。
     #[serde(default)]
     pub log_level: LogLevel,
@@ -1414,12 +1664,33 @@ pub struct AppSettings {
     pub remote_file_editor: RemoteFileEditorUserSettings,
     #[serde(default = "default_true")]
     pub direct_server_transfer_enabled: bool,
+    /// 文件传输发生文件夹冲突时，默认把「合并」作为推荐选项（issue #176）。
+    #[serde(default = "default_true")]
+    pub transfer_prefer_merge_for_directories: bool,
+    /// 文件传输发生同名文件冲突时，默认把「覆盖」作为推荐选项（issue #176）。
+    #[serde(default = "default_true")]
+    pub transfer_prefer_overwrite_for_files: bool,
+    /// 文件传输面板默认打开的本地目录；为空时使用用户家目录（issue #176）。
+    #[serde(default)]
+    pub transfer_default_local_directory: String,
     #[serde(default)]
     pub database_open_mode: DatabaseOpenMode,
     #[serde(default)]
     pub large_text_cell_editor_open_mode: LargeTextCellEditorOpenMode,
     #[serde(default)]
     pub startup_default_page: StartupDefaultPage,
+    /// 允许 Navop 接管的通用 URL scheme（`ssh://`、`sftp://` 等）。
+    ///
+    /// 空集合（默认）表示不接管任何通用 scheme。启用的 scheme 才会注册到系统，
+    /// 避免默认抢走终端、文件管理器的既有 `ssh://`、`sftp://` 关联。
+    #[serde(default)]
+    pub deeplink_schemes: Vec<String>,
+    /// 是否接管私有 `jms://` 深链接（JumpServer）。
+    ///
+    /// 这是 Navop 自有的协议，默认开启；用户可在「设置 → SSH → 链接协议」里
+    /// 关掉，关掉后既不再注册系统关联，也会拒绝打开 `jms://` 链接。
+    #[serde(default = "default_true")]
+    pub jump_deeplink_enabled: bool,
     /// 是否要求每次启动时输入主密钥后才能访问已保存的连接
     #[serde(default)]
     pub require_master_key_on_startup: bool,
@@ -1429,16 +1700,48 @@ pub struct AppSettings {
     /// 自动解锁时主密钥的保存位置
     #[serde(default)]
     pub master_key_storage: MasterKeyStorage,
+    /// 应用外壳与连接管理页是两个独立维度。
+    #[serde(default)]
+    pub app_layout: AppLayout,
+    /// 界面密度只调整几何间距，不改变字体大小。
+    #[serde(default)]
+    pub interface_density: AppearanceDensity,
+    /// Card/List/Tree 仅决定连接管理页，不决定应用外壳。
+    #[serde(default = "legacy_management_view")]
+    pub connection_management_view: ConnectionManagementView,
     #[serde(default)]
     pub home_connection_layout: HomeConnectionLayout,
+    /// 资源宽度使用稳定资源键，避免 EntityId 变化后丢失偏好。
+    #[serde(default = "default_resource_widths")]
+    pub resource_widths: std::collections::HashMap<String, f32>,
     /// 首页是否显示「最近连接」分组
     #[serde(default = "default_true")]
     pub home_show_recent_connections: bool,
+    /// 首页连接卡片是否在后台采集并显示远端 CPU/内存/磁盘占用（#279）。
+    #[serde(default = "default_true")]
+    pub home_show_host_metrics: bool,
+    /// 已开启「资源监控」的连接 ID。
+    ///
+    /// 监控页与首页列表共用这份选择：只有在这里的连接才会建立后台采集会话，
+    /// 默认空集合表示不为任何连接采集。
+    #[serde(default)]
+    pub monitored_connection_ids: BTreeSet<i64>,
     /// 连接列表排序方式
     #[serde(default)]
     pub connection_sort_order: ConnectionSortOrder,
+    /// B 的应用菜单宽度独立持久化，不与连接资源栏折叠混用。
+    #[serde(default = "default_true")]
+    pub home_navigation_menu_expanded: bool,
     #[serde(default = "default_true")]
     pub connection_sidebar_expanded: bool,
+    /// 每个资源栏各自的展开/收起偏好，键是资源栏的稳定键
+    /// （`resource_mount::stable_resource_key`）。
+    ///
+    /// 连接树仍由 `connection_sidebar_expanded` 管：树的折叠状态归树控件自己，
+    /// 这份表只管外壳托管的其它资源栏。分开存之后收起笔记目录不会顺带把数据库
+    /// 对象树、AI 会话列表一起收掉。
+    #[serde(default)]
+    pub resource_sidebar_expanded: std::collections::HashMap<String, bool>,
     #[serde(default)]
     pub connection_sidebar_tree_state: ConnectionSidebarTreeState,
     /// 是否启用SQL查询的自动保存功能
@@ -1469,6 +1772,18 @@ pub struct AppSettings {
     /// Navicat 的「每条语句的数据行数」一致（100）。
     #[serde(default = "default_sql_export_rows_per_statement")]
     pub sql_export_rows_per_statement: usize,
+    /// 新建数据库对话框里记住的授权角色；留空表示不授权。
+    ///
+    /// 建库成功后用于在该库里执行 schema 级授权，下次打开对话框时回填。
+    #[serde(default)]
+    pub create_database_grant_role: String,
+
+    /// 新建数据库对话框「建库后自动授权」开关的状态。
+    ///
+    /// 开启时建库成功后会把 public schema 的使用/建表权限授给与库同名的角色，
+    /// 下次打开对话框时沿用上次的选择。
+    #[serde(default = "default_create_database_grant_enabled")]
+    pub create_database_grant_enabled: bool,
     /// SQL 美化格式化设置
     #[serde(default)]
     pub sql_format: SqlFormatSettings,
@@ -1639,6 +1954,60 @@ pub fn is_installed_font_family(font: &str, installed_font_names: &[String]) -> 
             .any(|installed| installed.trim().eq_ignore_ascii_case(font))
 }
 
+/// 等宽字体下拉选项：内置精选 + 用户导入的等宽家族 + 系统已装字体。
+///
+/// 设置中心里「SQL 编辑器字体」「表格预览字体」「终端字体」共用这一份逻辑，
+/// 免得三处各自维护一套合并规则、选到不一样的字体。
+///
+/// 返回 `(家族名, 是否已安装)`；标签文案（尤其是「未安装」提示）交给调用方，
+/// 因为设置页分属不同 crate，i18n 方式不一样。
+pub fn monospace_font_options(
+    builtin_families: &[&str],
+    installed_font_names: &[String],
+    custom_monospace_families: &[String],
+) -> Vec<(String, bool)> {
+    let mut options = Vec::new();
+
+    for family in builtin_families {
+        let family = family.trim();
+        if is_supported_grid_monospace_font(family)
+            && !options.iter().any(|(value, _)| value == family)
+        {
+            options.push((
+                family.to_string(),
+                is_installed_font_family(family, installed_font_names),
+            ));
+        }
+    }
+
+    for family in custom_monospace_families {
+        let family = family.trim();
+        if is_supported_grid_monospace_font(family)
+            && !options.iter().any(|(value, _)| value == family)
+        {
+            options.push((
+                family.to_string(),
+                is_installed_font_family(family, installed_font_names),
+            ));
+        }
+    }
+
+    for family in installed_font_names {
+        let family = family.trim();
+        // 系统字体集合里混着 fallback-only 的 CJK 界面字体，选进去会被
+        // `normalize_grid_monospace_font_family` 静默改回默认值，直接不列。
+        if is_supported_grid_monospace_font(family)
+            && !options
+                .iter()
+                .any(|(value, _)| value.eq_ignore_ascii_case(family))
+        {
+            options.push((family.to_string(), true));
+        }
+    }
+
+    options
+}
+
 pub fn resolve_installed_grid_monospace_font_family(
     font_family: &str,
     installed_font_names: &[String],
@@ -1717,6 +2086,10 @@ fn default_terminal_font_size() -> f64 {
     15.0
 }
 
+fn default_terminal_line_height_scale() -> f32 {
+    AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE
+}
+
 fn default_terminal_scrollback_lines() -> usize {
     AppSettings::DEFAULT_TERMINAL_SCROLLBACK_LINES
 }
@@ -1731,6 +2104,18 @@ fn default_terminal_theme() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+pub const MIN_TERMINAL_SPLIT_RATIO: u8 = 10;
+pub const MAX_TERMINAL_SPLIT_RATIO: u8 = 90;
+pub const DEFAULT_TERMINAL_SPLIT_RATIO: u8 = 50;
+
+pub fn clamp_terminal_split_ratio(ratio: u8) -> u8 {
+    ratio.clamp(MIN_TERMINAL_SPLIT_RATIO, MAX_TERMINAL_SPLIT_RATIO)
+}
+
+fn default_terminal_split_ratio() -> u8 {
+    DEFAULT_TERMINAL_SPLIT_RATIO
 }
 
 fn default_auto_save_interval() -> f64 {
@@ -1757,12 +2142,17 @@ fn default_sql_export_rows_per_statement() -> usize {
     DEFAULT_SQL_EXPORT_ROWS_PER_STATEMENT
 }
 
+fn default_create_database_grant_enabled() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             main_window_size: None,
             main_window_state: None,
             close_button_behavior: CloseButtonBehavior::default(),
+            tab_double_click_action: TabDoubleClickAction::default(),
             locale: default_locale(),
             theme_mode: default_theme_mode(),
             auto_switch_theme: false,
@@ -1778,15 +2168,21 @@ impl Default for AppSettings {
             sql_editor_font_family: default_monospace_font_family(),
             sql_editor_font_size: default_sql_editor_font_size(),
             sql_editor_hover_enabled: default_sql_editor_hover_enabled(),
+            sql_editor_statement_frame_enabled: false,
             table_preview_font_family: default_monospace_font_family(),
             markdown_code_font_family: default_monospace_font_family(),
+            notes_markdown_default_view_mode: MarkdownDefaultViewMode::default(),
             terminal_font_family: default_monospace_font_family(),
             custom_fonts: Vec::new(),
             terminal_font_size: default_terminal_font_size(),
+            terminal_line_height_scale: default_terminal_line_height_scale(),
             terminal_scrollback_lines: default_terminal_scrollback_lines(),
             terminal_auto_copy: default_true(),
             terminal_enable_autocomplete: default_true(),
             terminal_show_suggestion_popup: default_true(),
+            terminal_show_pane_toolbar: default_true(),
+            terminal_horizontal_split_ratio: default_terminal_split_ratio(),
+            terminal_vertical_split_ratio: default_terminal_split_ratio(),
             terminal_suggestion_popup_opacity: default_terminal_suggestion_popup_opacity(),
             terminal_middle_click_paste: default_true(),
             terminal_right_click_paste: false,
@@ -1794,15 +2190,23 @@ impl Default for AppSettings {
             terminal_sync_path_with_terminal: true,
             terminal_theme: default_terminal_theme(),
             terminal_cursor_blink: false,
+            terminal_default_encoding: StoredTerminalEncoding::Utf8,
+            terminal_record_typed_history: false,
             terminal_confirm_multiline_paste: default_true(),
             terminal_confirm_high_risk_command: default_true(),
             terminal_auto_session_logging: default_true(),
             terminal_selection_highlight: default_true(),
             terminal_show_timestamps: false,
             terminal_show_line_numbers: false,
+            terminal_desktop_notification_mode: TerminalDesktopNotificationMode::default(),
+            terminal_desktop_notification_duration: TerminalDesktopNotificationDuration::default(),
+            terminal_desktop_notification_sound: default_true(),
             terminal_tool_panel_placements: BTreeMap::new(),
+            terminal_tmux_integration: true,
+            terminal_tmux_socket: String::new(),
             local_terminal_profile: LocalTerminalProfileSettings::default(),
             log_file_path: String::new(),
+            sql_queries_dir: String::new(),
             log_level: LogLevel::default(),
             update_mirror: None,
             sync_enabled: false,
@@ -1814,16 +2218,29 @@ impl Default for AppSettings {
             personal_sync: PersonalSyncSettings::default(),
             remote_file_editor: RemoteFileEditorUserSettings::default(),
             direct_server_transfer_enabled: true,
+            transfer_prefer_merge_for_directories: true,
+            transfer_prefer_overwrite_for_files: true,
+            transfer_default_local_directory: String::new(),
             database_open_mode: DatabaseOpenMode::default(),
             large_text_cell_editor_open_mode: LargeTextCellEditorOpenMode::default(),
             startup_default_page: StartupDefaultPage::default(),
+            deeplink_schemes: Vec::new(),
+            jump_deeplink_enabled: true,
             require_master_key_on_startup: false,
             portable_remember_master_key: false,
             master_key_storage: MasterKeyStorage::SystemCredentialStore,
+            app_layout: AppLayout::default(),
+            connection_management_view: ConnectionManagementView::default(),
+            resource_widths: default_resource_widths(),
             home_connection_layout: HomeConnectionLayout::default(),
+            interface_density: AppearanceDensity::default(),
             home_show_recent_connections: true,
+            home_show_host_metrics: true,
+            monitored_connection_ids: BTreeSet::new(),
             connection_sort_order: ConnectionSortOrder::default(),
+            home_navigation_menu_expanded: true,
             connection_sidebar_expanded: true,
+            resource_sidebar_expanded: std::collections::HashMap::new(),
             connection_sidebar_tree_state: ConnectionSidebarTreeState::default(),
             enable_sql_auto_save: true,
             sql_auto_save_interval: default_auto_save_interval(),
@@ -1834,6 +2251,8 @@ impl Default for AppSettings {
             table_show_column_comment: false,
             sql_query_max_rows: default_sql_query_max_rows(),
             sql_export_rows_per_statement: default_sql_export_rows_per_statement(),
+            create_database_grant_role: String::new(),
+            create_database_grant_enabled: default_create_database_grant_enabled(),
             sql_format: SqlFormatSettings::default(),
             custom_keybindings: HashMap::new(),
         }
@@ -1892,6 +2311,9 @@ impl Global for AppSettings {}
 impl AppSettings {
     pub const MIN_WINDOW_OPACITY: f32 = 0.5;
     pub const MAX_WINDOW_OPACITY: f32 = 1.0;
+    pub const DEFAULT_TERMINAL_LINE_HEIGHT_SCALE: f32 = 1.4;
+    pub const MIN_TERMINAL_LINE_HEIGHT_SCALE: f32 = 1.0;
+    pub const MAX_TERMINAL_LINE_HEIGHT_SCALE: f32 = 2.5;
     pub const DEFAULT_TERMINAL_SCROLLBACK_LINES: usize = 100_000;
     pub const MIN_TERMINAL_SCROLLBACK_LINES: usize = 1_000;
     pub const MAX_TERMINAL_SCROLLBACK_LINES: usize = 1_000_000;
@@ -1905,6 +2327,56 @@ impl AppSettings {
             self.require_master_key_on_startup,
             self.portable_remember_master_key,
         )
+    }
+
+    /// Navop 私有深链接 scheme（JumpServer），默认启用。
+    pub const PRIVATE_DEEPLINK_SCHEME: &'static str = "jms";
+
+    /// 该 scheme 是否允许打开深链接；`jms://` 由用户开关控制，默认开启。
+    pub fn deeplink_scheme_enabled(&self, scheme: &str) -> bool {
+        if scheme.eq_ignore_ascii_case(Self::PRIVATE_DEEPLINK_SCHEME) {
+            return self.jump_deeplink_enabled;
+        }
+        self.deeplink_schemes
+            .iter()
+            .any(|enabled| enabled.eq_ignore_ascii_case(scheme))
+    }
+
+    /// 需要注册到系统的全部 scheme：私有 scheme 启用时在最前，其余按用户启用。
+    pub fn enabled_deeplink_schemes(&self) -> Vec<String> {
+        let mut schemes = Vec::new();
+        if self.jump_deeplink_enabled {
+            schemes.push(Self::PRIVATE_DEEPLINK_SCHEME.to_string());
+        }
+        for scheme in &self.deeplink_schemes {
+            let scheme = scheme.trim();
+            if scheme.is_empty()
+                || schemes
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(scheme))
+            {
+                continue;
+            }
+            schemes.push(scheme.to_string());
+        }
+        schemes
+    }
+
+    /// 启用/停用某个 scheme；私有 `jms://` 写进独立开关，默认开启。
+    pub fn set_deeplink_scheme_enabled(&mut self, scheme: &str, enabled: bool) {
+        let scheme = scheme.trim();
+        if scheme.is_empty() {
+            return;
+        }
+        if scheme.eq_ignore_ascii_case(Self::PRIVATE_DEEPLINK_SCHEME) {
+            self.jump_deeplink_enabled = enabled;
+            return;
+        }
+        self.deeplink_schemes
+            .retain(|known| !known.eq_ignore_ascii_case(scheme));
+        if enabled {
+            self.deeplink_schemes.push(scheme.to_string());
+        }
     }
 
     fn migrate_legacy_mcp_toolsets(&mut self) {
@@ -1955,6 +2427,17 @@ impl AppSettings {
         )
     }
 
+    pub fn normalize_terminal_line_height_scale(scale: f32) -> f32 {
+        if scale.is_finite() {
+            scale.clamp(
+                Self::MIN_TERMINAL_LINE_HEIGHT_SCALE,
+                Self::MAX_TERMINAL_LINE_HEIGHT_SCALE,
+            )
+        } else {
+            Self::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE
+        }
+    }
+
     pub fn normalize_terminal_suggestion_popup_opacity(opacity: f32) -> f32 {
         if opacity.is_finite() {
             opacity.clamp(
@@ -1967,6 +2450,8 @@ impl AppSettings {
     }
 
     pub fn normalize_terminal_settings(&mut self) {
+        self.terminal_line_height_scale =
+            Self::normalize_terminal_line_height_scale(self.terminal_line_height_scale);
         self.terminal_scrollback_lines =
             Self::normalize_terminal_scrollback_lines(self.terminal_scrollback_lines);
         self.terminal_suggestion_popup_opacity = Self::normalize_terminal_suggestion_popup_opacity(
@@ -2011,6 +2496,36 @@ impl AppSettings {
         cx.set_global(settings);
     }
 
+    /// 新设置先成功落盘再广播，避免多窗口拿到一份并未保存的状态。
+    pub fn try_update_and_save(
+        cx: &mut App,
+        update: impl FnOnce(&mut AppSettings),
+    ) -> Result<(), String> {
+        let mut settings = Self::current(cx);
+        update(&mut settings);
+        settings.normalize_font_settings();
+        settings.normalize_appearance_settings();
+        settings.normalize_terminal_settings();
+        settings.try_save()?;
+        cx.set_global(settings);
+        Ok(())
+    }
+
+    pub fn try_save(&self) -> Result<(), String> {
+        if crate::app_paths::initialized_paths().is_none() {
+            return Err("应用路径尚未初始化，不能保存设置".to_owned());
+        }
+        if LOAD_DEGRADED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("设置文件加载失败，本次运行拒绝覆盖原设置".to_owned());
+        }
+        let path = Self::config_path().ok_or_else(|| "无法确定设置路径".to_owned())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let content = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+        write_settings_atomically(&path, &content).map_err(|error| error.to_string())
+    }
+
     pub fn update_and_save(cx: &mut App, update: impl FnOnce(&mut AppSettings)) {
         let mut settings = Self::current(cx);
         update(&mut settings);
@@ -2019,6 +2534,20 @@ impl AppSettings {
         settings.normalize_terminal_settings();
         settings.save();
         cx.set_global(settings);
+    }
+
+    /// 该连接是否已开启资源监控（监控页与首页列表共用同一份选择）。
+    pub fn connection_monitoring_enabled(&self, connection_id: i64) -> bool {
+        self.monitored_connection_ids.contains(&connection_id)
+    }
+
+    /// 开启或关闭某连接的资源监控；返回选择是否真的发生变化。
+    pub fn set_connection_monitoring(&mut self, connection_id: i64, enabled: bool) -> bool {
+        if enabled {
+            self.monitored_connection_ids.insert(connection_id)
+        } else {
+            self.monitored_connection_ids.remove(&connection_id)
+        }
     }
 
     pub fn current_system_hotkey(&self) -> &str {
@@ -2038,15 +2567,10 @@ impl AppSettings {
     }
 
     pub fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
-
-        if !path.exists() {
-            return Self::default();
-        }
-
-        Self::load_from(&path)
+        let settings = Self::config_path()
+            .filter(|path| path.exists())
+            .map_or_else(Self::default, |path| Self::load_from(&path));
+        settings
     }
 
     /// 只把 settings.json 里的 `log_file_path` 取出来，不做整份反序列化。
@@ -2060,6 +2584,34 @@ impl AppSettings {
         };
 
         Self::peek_log_file_path_from(&path)
+    }
+
+    /// 只把 settings.json 里的 `sql_queries_dir` 取出来。
+    ///
+    /// 查询目录由 `get_queries_dir()` 在没有 `App` 上下文的地方解析（保存 SQL、
+    /// 列目录），所以这里走磁盘直读，与 [`Self::peek_log_file_path`] 同一思路。
+    pub fn peek_sql_queries_dir() -> String {
+        let Some(path) = Self::config_path() else {
+            return String::new();
+        };
+
+        Self::peek_sql_queries_dir_from(&path)
+    }
+
+    fn peek_sql_queries_dir_from(path: &Path) -> String {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return String::new();
+        };
+
+        serde_json::from_str::<serde_json::Value>(&content)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("sql_queries_dir")
+                    .and_then(|dir| dir.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
     }
 
     /// 启动阶段只读一句配置：日志级别要在 `load()` 之前装好过滤器。
@@ -2101,7 +2653,11 @@ impl AppSettings {
 
     fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(content) => match serde_json::from_str::<Self>(&content) {
+            Ok(content) => match serde_json::from_str::<serde_json::Value>(&content)
+                .map_err(serde_json::Error::into)
+                .and_then(|value| migrate_layout_settings(value).map_err(serde_json::Error::into))
+                .and_then(|value| serde_json::from_value::<Self>(value))
+            {
                 Ok(mut settings) => {
                     info!("Settings loaded from {:?}", path);
                     settings.migrate_legacy_mcp_toolsets();
@@ -2281,6 +2837,45 @@ impl AppSettings {
 ///
 /// 备份保留多代（`settings.json.bak`、`.bak.1`、`.bak.2`）：只留一代时，坏掉的默认值
 /// 被启动期连续 save 两次就会把仅有的好配置顶掉，之后再无回滚可能。
+/// 只在字段缺失时迁移，避免覆盖用户已经显式保存的新设置。
+fn migrate_layout_settings(
+    mut value: serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let Some(object) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    let legacy = object
+        .get("home_connection_layout")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if !matches!(
+        object.get("app_layout").and_then(serde_json::Value::as_str),
+        Some("global_navigation" | "home_navigation")
+    ) {
+        object.insert(
+            "app_layout".to_owned(),
+            serde_json::Value::String("global_navigation".to_owned()),
+        );
+    }
+    if !matches!(
+        object
+            .get("connection_management_view")
+            .and_then(serde_json::Value::as_str),
+        Some("card" | "list" | "tree")
+    ) {
+        let management = match legacy.as_str() {
+            Some("list") => "list",
+            Some("tree") => "tree",
+            _ => "card",
+        };
+        object.insert(
+            "connection_management_view".to_owned(),
+            serde_json::Value::String(management.to_owned()),
+        );
+    }
+    Ok(value)
+}
+
 fn write_settings_atomically(path: &Path, content: &str) -> std::io::Result<()> {
     let file_name = path
         .file_name()
@@ -2354,29 +2949,159 @@ fn quarantine_corrupt_settings(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use crate::storage::StoredTerminalEncoding;
     use gpui::px;
     use gpui_component::{Theme, ThemeMode};
     use std::path::PathBuf;
 
     use super::{
-        AiChatBackendSelection, AiChatSettings, AiChatToolExecutionMode, AppSettings,
-        CloseButtonBehavior, ConnectionSortOrder, CustomFont, DEFAULT_AI_REQUEST_TIMEOUT_SECS,
-        DEFAULT_MCP_APPROVAL_TIMEOUT_MS, DEFAULT_SQL_EXPORT_ROWS_PER_STATEMENT,
-        DEFAULT_TERMINAL_THEME, HomeConnectionLayout, LOCALE_SYSTEM, LargeTextCellEditorOpenMode,
-        LocalTerminalProfileKind, LocalTerminalProfileSettings, LogLevel,
-        MAX_AI_REQUEST_TIMEOUT_SECS, MAX_CUSTOM_SYSTEM_PROMPT_CHARS, MAX_RECENT_WORKSPACE_ROOTS,
-        MAX_REMEMBERED_ACP_SESSIONS, MIN_AI_REQUEST_TIMEOUT_SECS, MainWindowState,
-        MasterKeyStorage, McpPermissionMode, McpServerMode, PersonalSyncBackendKind,
-        RemoteFileOpenMode, SidebarPlacement, SqlFormatSettings, SqlIndentStyle, SqlKeywordCase,
-        StartupDefaultPage, SyncProvider, TableViewMode, UpdateMirror,
+        AiChatBackendSelection, AiChatSettings, AiChatToolExecutionMode, AppLayout, AppSettings,
+        AppearanceDensity, CloseButtonBehavior, ConnectionManagementView, ConnectionSortOrder,
+        CustomFont, DEFAULT_AI_REQUEST_TIMEOUT_SECS, DEFAULT_MCP_APPROVAL_TIMEOUT_MS,
+        DEFAULT_SQL_EXPORT_ROWS_PER_STATEMENT, DEFAULT_TERMINAL_THEME, HomeConnectionLayout,
+        LOCALE_SYSTEM, LargeTextCellEditorOpenMode, LocalTerminalProfileKind,
+        LocalTerminalProfileSettings, LogLevel, MAX_AI_REQUEST_TIMEOUT_SECS,
+        MAX_CUSTOM_SYSTEM_PROMPT_CHARS, MAX_RECENT_WORKSPACE_ROOTS, MAX_REMEMBERED_ACP_SESSIONS,
+        MIN_AI_REQUEST_TIMEOUT_SECS, MainWindowState, MarkdownDefaultViewMode, MasterKeyStorage,
+        McpPermissionMode, McpServerMode, PersonalSyncBackendKind, RemoteFileOpenMode,
+        SidebarPlacement, SqlFormatSettings, SqlIndentStyle, SqlKeywordCase, StartupDefaultPage,
+        SyncProvider, TabDoubleClickAction, TableViewMode, TerminalDesktopNotificationDuration,
+        TerminalDesktopNotificationMode, UpdateMirror,
         default_grid_font_fallback_families, default_grid_monospace_font_family,
         grid_monospace_font, installed_grid_monospace_font, is_installed_font_family,
-        resolve_installed_grid_monospace_font_family,
+        migrate_layout_settings, monospace_font_options,
+        resolve_installed_grid_monospace_font_family, write_settings_atomically,
     };
+
+    #[test]
+    fn terminal_default_encoding_defaults_to_utf8() {
+        assert_eq!(
+            AppSettings::default().terminal_default_encoding,
+            StoredTerminalEncoding::Utf8
+        );
+    }
+
+    #[test]
+    fn terminal_default_encoding_deserializes_from_settings_json() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"terminal_default_encoding":"gbk"}"#).expect("settings json");
+        assert_eq!(
+            settings.terminal_default_encoding,
+            StoredTerminalEncoding::Gbk
+        );
+
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+        assert_eq!(
+            legacy.terminal_default_encoding,
+            StoredTerminalEncoding::Utf8
+        );
+    }
+
+    #[test]
+    fn typed_history_recording_is_opt_in() {
+        assert!(!AppSettings::default().terminal_record_typed_history);
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"terminal_record_typed_history":true}"#)
+                .expect("settings json");
+        assert!(settings.terminal_record_typed_history);
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings json");
+        assert!(!legacy.terminal_record_typed_history);
+    }
 
     #[test]
     fn app_settings_disables_sync_by_default() {
         assert!(!AppSettings::default().sync_enabled);
+    }
+
+    #[test]
+    fn interface_density_defaults_to_normal_and_round_trips() {
+        let legacy: AppSettings = serde_json::from_str("{}").expect("旧配置应保持兼容");
+        assert_eq!(legacy.interface_density, AppearanceDensity::Normal);
+        assert_eq!(
+            AppSettings::default().interface_density,
+            AppearanceDensity::Normal
+        );
+
+        for (density, serialized) in [
+            (AppearanceDensity::Compact, "compact"),
+            (AppearanceDensity::Normal, "normal"),
+            (AppearanceDensity::Comfortable, "comfortable"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(density).expect("序列化密度"),
+                serde_json::json!(serialized)
+            );
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({
+                "interface_density": serialized,
+            }))
+            .expect("反序列化密度");
+            assert_eq!(settings.interface_density, density);
+        }
+    }
+
+    #[test]
+    fn deeplink_schemes_default_to_jms_only() {
+        let settings = AppSettings::default();
+        assert!(settings.deeplink_schemes.is_empty());
+        assert!(settings.jump_deeplink_enabled);
+        assert!(settings.deeplink_scheme_enabled("jms"));
+        assert!(!settings.deeplink_scheme_enabled("ssh"));
+        assert!(!settings.deeplink_scheme_enabled("sftp"));
+        assert_eq!(vec!["jms".to_string()], settings.enabled_deeplink_schemes());
+    }
+
+    #[test]
+    fn deeplink_scheme_toggles_are_case_insensitive_and_deduplicated() {
+        let mut settings = AppSettings::default();
+        settings.set_deeplink_scheme_enabled("SSH", true);
+        settings.set_deeplink_scheme_enabled("sftp", true);
+        settings.set_deeplink_scheme_enabled("ssh", true);
+        assert!(settings.deeplink_scheme_enabled("ssh"));
+        assert!(settings.deeplink_scheme_enabled("SFTP"));
+        // 重新启用只是刷新位置，不会重复；私有 scheme 启用时在最前。
+        assert_eq!(
+            vec!["jms".to_string(), "sftp".to_string(), "ssh".to_string()],
+            settings.enabled_deeplink_schemes()
+        );
+
+        settings.set_deeplink_scheme_enabled("ssh", false);
+        assert!(!settings.deeplink_scheme_enabled("ssh"));
+        assert_eq!(
+            vec!["jms".to_string(), "sftp".to_string()],
+            settings.enabled_deeplink_schemes()
+        );
+
+        // 私有 scheme 也能被设置关掉，并从注册清单里消失。
+        settings.set_deeplink_scheme_enabled("jms", false);
+        assert!(!settings.deeplink_scheme_enabled("jms"));
+        assert_eq!(
+            vec!["sftp".to_string()],
+            settings.enabled_deeplink_schemes()
+        );
+
+        settings.set_deeplink_scheme_enabled("JMS", true);
+        assert!(settings.deeplink_scheme_enabled("jms"));
+        assert_eq!(
+            vec!["jms".to_string(), "sftp".to_string()],
+            settings.enabled_deeplink_schemes()
+        );
+    }
+
+    #[test]
+    fn deeplink_schemes_round_trip_through_json() {
+        let mut settings = AppSettings::default();
+        settings.set_deeplink_scheme_enabled("sftp", true);
+        settings.set_deeplink_scheme_enabled("jms", false);
+        let json = serde_json::to_string(&settings).expect("serialize");
+        let restored: AppSettings = serde_json::from_str(&json).expect("deserialize");
+        assert!(restored.deeplink_scheme_enabled("sftp"));
+        assert!(!restored.deeplink_scheme_enabled("ssh"));
+        assert!(!restored.deeplink_scheme_enabled("jms"));
+
+        let legacy: AppSettings =
+            serde_json::from_str("{}").expect("missing field falls back to the default");
+        assert!(legacy.deeplink_schemes.is_empty());
+        assert!(legacy.deeplink_scheme_enabled("jms"));
     }
 
     #[test]
@@ -2437,6 +3162,31 @@ mod tests {
             serde_json::json!(21.0),
             "备份应保留覆盖前的上一份内容"
         );
+    }
+
+    #[test]
+    fn peek_sql_queries_dir_reads_the_configured_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"sql_queries_dir":"/tmp/navop-queries","font_size":"坏值"}"#,
+        )
+        .expect("write settings");
+
+        assert_eq!(
+            AppSettings::peek_sql_queries_dir_from(&path),
+            "/tmp/navop-queries"
+        );
+    }
+
+    #[test]
+    fn peek_sql_queries_dir_is_empty_when_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"log_file_path":"/tmp/navop.log"}"#).expect("write settings");
+
+        assert_eq!(AppSettings::peek_sql_queries_dir_from(&path), "");
     }
 
     #[test]
@@ -2507,6 +3257,80 @@ mod tests {
         assert!((settings.font_size - 13.0).abs() < f64::EPSILON);
         assert_eq!(settings.sql_format.keyword_case, SqlKeywordCase::Upper);
         assert_eq!(settings.sql_format.indent, SqlIndentStyle::Tabs);
+    }
+
+    #[test]
+    fn notes_markdown_default_view_mode_defaults_to_wysiwyg_and_round_trips() {
+        assert_eq!(
+            MarkdownDefaultViewMode::default(),
+            MarkdownDefaultViewMode::Wysiwyg
+        );
+        let settings = AppSettings {
+            notes_markdown_default_view_mode: MarkdownDefaultViewMode::Source,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize app settings");
+        assert!(json.contains(r#""notes_markdown_default_view_mode":"source""#));
+        let restored: AppSettings = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(
+            restored.notes_markdown_default_view_mode,
+            MarkdownDefaultViewMode::Source
+        );
+
+        let legacy: AppSettings =
+            serde_json::from_value(serde_json::json!({})).expect("empty deserialize");
+        assert_eq!(
+            legacy.notes_markdown_default_view_mode,
+            MarkdownDefaultViewMode::Wysiwyg
+        );
+    }
+
+    #[test]
+    fn home_show_host_metrics_defaults_on_and_survives_legacy_configs() {
+        // 默认开启：用户升级后无需手动打开就能在卡片上看到资源占用。
+        assert!(AppSettings::default().home_show_host_metrics);
+
+        let settings = AppSettings {
+            home_show_host_metrics: false,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize app settings");
+        assert!(json.contains(r#""home_show_host_metrics":false"#));
+        let restored: AppSettings = serde_json::from_str(&json).expect("roundtrip");
+        assert!(!restored.home_show_host_metrics);
+
+        // 旧配置缺省该字段时回退到默认开启（向后兼容）。
+        let legacy_settings: AppSettings =
+            serde_json::from_value(serde_json::json!({})).expect("empty deserialize");
+        assert!(legacy_settings.home_show_host_metrics);
+    }
+
+    #[test]
+    fn connection_monitoring_defaults_off_and_round_trips() {
+        // 监控页与首页共用这份选择；默认空集合表示不为任何连接采集数据。
+        let settings = AppSettings::default();
+        assert!(settings.monitored_connection_ids.is_empty());
+        assert!(!settings.connection_monitoring_enabled(7));
+
+        let mut settings = AppSettings::default();
+        assert!(settings.set_connection_monitoring(7, true));
+        // 重复开启不产生状态变化，避免无意义的设置写盘。
+        assert!(!settings.set_connection_monitoring(7, true));
+        assert!(settings.connection_monitoring_enabled(7));
+
+        let json = serde_json::to_string(&settings).expect("serialize app settings");
+        assert!(json.contains(r#""monitored_connection_ids":[7]"#));
+        let restored: AppSettings = serde_json::from_str(&json).expect("roundtrip");
+        assert!(restored.connection_monitoring_enabled(7));
+
+        let mut disabled = restored.clone();
+        assert!(disabled.set_connection_monitoring(7, false));
+        assert!(!disabled.connection_monitoring_enabled(7));
+
+        // 旧配置缺省该字段时默认不采集。
+        let legacy: AppSettings =
+            serde_json::from_value(serde_json::json!({})).expect("empty deserialize");
+        assert!(legacy.monitored_connection_ids.is_empty());
     }
 
     #[test]
@@ -2652,8 +3476,68 @@ mod tests {
     }
 
     #[test]
+    fn tab_double_click_action_defaults_round_trips_and_falls_back() {
+        assert_eq!(
+            TabDoubleClickAction::None,
+            AppSettings::default().tab_double_click_action
+        );
+
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(TabDoubleClickAction::None, legacy.tab_double_click_action);
+
+        for action in [
+            TabDoubleClickAction::None,
+            TabDoubleClickAction::DuplicateTab,
+            TabDoubleClickAction::RenameTab,
+            TabDoubleClickAction::CloseTab,
+        ] {
+            let mut settings = AppSettings::default();
+            settings.tab_double_click_action = action;
+            let json = serde_json::to_value(&settings).unwrap();
+            let restored: AppSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(action, restored.tab_double_click_action);
+            assert_eq!(action, TabDoubleClickAction::from_str(action.as_str()));
+        }
+
+        assert_eq!(
+            TabDoubleClickAction::None,
+            TabDoubleClickAction::from_str("unknown_action")
+        );
+    }
+
+    #[test]
     fn app_settings_enables_direct_server_transfer_by_default() {
         assert!(AppSettings::default().direct_server_transfer_enabled);
+    }
+
+    #[test]
+    fn transfer_conflicts_default_to_merge_for_directories_and_overwrite_for_files() {
+        let settings = AppSettings::default();
+
+        assert!(settings.transfer_prefer_merge_for_directories);
+        assert!(settings.transfer_prefer_overwrite_for_files);
+    }
+
+    #[test]
+    fn transfer_default_local_directory_is_empty_by_default() {
+        assert!(
+            AppSettings::default()
+                .transfer_default_local_directory
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn legacy_app_settings_keep_transfer_conflict_defaults() {
+        let mut value = serde_json::to_value(AppSettings::default()).expect("serialize settings");
+        let object = value.as_object_mut().expect("settings object");
+        object.remove("transfer_prefer_merge_for_directories");
+        object.remove("transfer_prefer_overwrite_for_files");
+
+        let settings: AppSettings = serde_json::from_value(value).expect("deserialize settings");
+
+        assert!(settings.transfer_prefer_merge_for_directories);
+        assert!(settings.transfer_prefer_overwrite_for_files);
     }
 
     #[test]
@@ -3154,10 +4038,13 @@ mod tests {
     }
 
     #[test]
-    fn app_settings_defaults_to_modern_home_with_cards_and_expanded_sidebar() {
+    fn app_settings_defaults_to_global_navigation_and_expanded_sidebar() {
         let settings = AppSettings::default();
 
-        assert_eq!(HomeConnectionLayout::Card, settings.home_connection_layout);
+        assert_eq!(
+            HomeConnectionLayout::Navigation,
+            settings.home_connection_layout
+        );
         assert_eq!(ConnectionSortOrder::Natural, settings.connection_sort_order);
         assert!(settings.connection_sidebar_expanded);
     }
@@ -3182,6 +4069,40 @@ mod tests {
         assert_eq!(
             ConnectionSortOrder::Natural,
             ConnectionSortOrder::from_value("unknown")
+        );
+    }
+
+    #[test]
+    fn resource_sidebar_expanded_state_is_per_resource() {
+        // 老配置里没有这张表：读出来是空的，由外壳按「默认展开」兜底。
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({
+            "connection_sidebar_expanded": false
+        }))
+        .expect("旧配置应能读");
+        assert!(legacy.resource_sidebar_expanded.is_empty());
+
+        let mut settings = AppSettings::default();
+        // 连接树收起、笔记目录仍然收起自己那份，两者互不覆盖。
+        settings.connection_sidebar_expanded = false;
+        settings
+            .resource_sidebar_expanded
+            .insert("notes".to_owned(), false);
+        let saved = serde_json::to_value(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            Some(&false),
+            restored.resource_sidebar_expanded.get("notes")
+        );
+        assert!(
+            restored
+                .resource_sidebar_expanded
+                .get("db_objects")
+                .is_none(),
+            "只收起的笔记目录不能顺带把数据库对象树也写成收起"
+        );
+        assert!(
+            !restored.connection_sidebar_expanded,
+            "连接树的折叠位仍然只由 connection_sidebar_expanded 表达"
         );
     }
 
@@ -3626,6 +4547,58 @@ mod tests {
     }
 
     #[test]
+    fn monospace_font_options_skip_fallback_only_cjk_fonts() {
+        let options = monospace_font_options(
+            &["Menlo", "Noto Sans Mono CJK SC", "PingFang SC", "SimSun"],
+            &[],
+            &[],
+        );
+        let values = options
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect::<Vec<_>>();
+
+        assert_eq!(values, vec!["Menlo".to_string()]);
+    }
+
+    #[test]
+    fn monospace_font_options_append_custom_and_installed_families() {
+        let options = monospace_font_options(
+            &["Menlo"],
+            &["menlo".to_string(), "Sarasa Mono SC".to_string()],
+            &[
+                "Custom Mono".to_string(),
+                "Noto Sans Mono CJK SC".to_string(),
+                "Custom Mono".to_string(),
+            ],
+        );
+
+        assert_eq!(
+            options,
+            vec![
+                ("Menlo".to_string(), true),
+                ("Custom Mono".to_string(), false),
+                // 系统里已装的字体不再标未安装；内置项大小写不同也不重复列。
+                ("Sarasa Mono SC".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn monospace_font_options_report_installed_state_for_builtins() {
+        let installed = vec!["Menlo".to_string()];
+        let options = monospace_font_options(&["Menlo", "Fira Code"], &installed, &[]);
+
+        assert_eq!(
+            options,
+            vec![
+                ("Menlo".to_string(), true),
+                ("Fira Code".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
     fn resolve_installed_grid_font_rejects_missing_requested_family() {
         let default = default_grid_monospace_font_family();
         let installed = vec![default.to_string(), "PingFang SC".to_string()];
@@ -3863,6 +4836,43 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_local_session_that_already_owns_a_protocol_session() {
+        let mut settings = AiChatSettings::default();
+        settings.remember_acp_session("session-a", "agent-1", "acp-session-1");
+        settings.remember_acp_session("session-b", "agent-1", "acp-session-2");
+        settings.remember_acp_session("session-c", "agent-2", "acp-session-1");
+
+        // 同一条协议会话只认自己 agent 下那条内置会话：两个 agent 的 id 空间
+        // 是分开的。
+        assert_eq!(
+            Some("session-a"),
+            settings.local_session_for_acp_session("agent-1", "acp-session-1")
+        );
+        assert_eq!(
+            Some("session-b"),
+            settings.local_session_for_acp_session("agent-1", "acp-session-2")
+        );
+        assert_eq!(
+            Some("session-c"),
+            settings.local_session_for_acp_session("agent-2", "acp-session-1")
+        );
+        // 没记过 / 空值都不该命中。
+        assert_eq!(
+            None,
+            settings.local_session_for_acp_session("agent-1", "acp-session-9")
+        );
+        assert_eq!(
+            None,
+            settings.local_session_for_acp_session("agent-2", "acp-session-2")
+        );
+        assert_eq!(
+            None,
+            settings.local_session_for_acp_session("", "acp-session-1")
+        );
+        assert_eq!(None, settings.local_session_for_acp_session("agent-1", ""));
+    }
+
+    #[test]
     fn remembering_an_acp_session_ignores_blank_values() {
         let mut settings = AiChatSettings::default();
         settings.remember_acp_session("", "agent", "acp");
@@ -4041,6 +5051,57 @@ mod tests {
     }
 
     #[test]
+    fn terminal_line_height_scale_defaults_and_normalizes() {
+        let settings = AppSettings::default();
+
+        assert_eq!(
+            AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+
+        let mut settings = AppSettings {
+            terminal_line_height_scale: 0.5,
+            ..AppSettings::default()
+        };
+        settings.normalize_terminal_settings();
+        assert_eq!(
+            AppSettings::MIN_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+
+        let mut settings = AppSettings {
+            terminal_line_height_scale: 3.0,
+            ..AppSettings::default()
+        };
+        settings.normalize_terminal_settings();
+        assert_eq!(
+            AppSettings::MAX_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+
+        let mut settings = AppSettings {
+            terminal_line_height_scale: f32::NAN,
+            ..AppSettings::default()
+        };
+        settings.normalize_terminal_settings();
+        assert_eq!(
+            AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+    }
+
+    #[test]
+    fn legacy_app_settings_receive_default_terminal_line_height_scale() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({"locale": "zh-CN"}))
+            .expect("旧版设置应能反序列化");
+
+        assert_eq!(
+            AppSettings::DEFAULT_TERMINAL_LINE_HEIGHT_SCALE,
+            settings.terminal_line_height_scale
+        );
+    }
+
+    #[test]
     fn legacy_app_settings_receive_default_terminal_suggestion_popup_opacity() {
         // issue #73：弹层不透明度是后加的字段，旧配置里没有，反序列化必须
         // 落到 0.96（透出 4%）而不是 f32 的 0.0（弹层全透明、完全读不了）。
@@ -4056,6 +5117,89 @@ mod tests {
             .expect("旧版设置应能反序列化");
 
         assert_eq!(DEFAULT_TERMINAL_THEME, settings.terminal_theme);
+    }
+
+    #[test]
+    fn terminal_desktop_notification_mode_defaults_round_trips_and_falls_back() {
+        assert_eq!(
+            TerminalDesktopNotificationMode::UnfocusedOrInactiveTab,
+            AppSettings::default().terminal_desktop_notification_mode
+        );
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({"locale": "zh-CN"}))
+            .expect("旧版设置应能反序列化");
+        assert_eq!(
+            TerminalDesktopNotificationMode::UnfocusedOrInactiveTab,
+            legacy.terminal_desktop_notification_mode
+        );
+
+        for mode in [
+            TerminalDesktopNotificationMode::UnfocusedOrInactiveTab,
+            TerminalDesktopNotificationMode::UnfocusedWindowOnly,
+            TerminalDesktopNotificationMode::Always,
+            TerminalDesktopNotificationMode::Off,
+        ] {
+            let settings = AppSettings {
+                terminal_desktop_notification_mode: mode,
+                ..AppSettings::default()
+            };
+            let json = serde_json::to_string(&settings).expect("应序列化终端桌面通知策略");
+            let restored: AppSettings =
+                serde_json::from_str(&json).expect("应反序列化终端桌面通知策略");
+            assert_eq!(mode, restored.terminal_desktop_notification_mode);
+            assert_eq!(
+                mode,
+                TerminalDesktopNotificationMode::from_str(mode.as_str())
+            );
+        }
+
+        assert_eq!(
+            TerminalDesktopNotificationMode::UnfocusedOrInactiveTab,
+            TerminalDesktopNotificationMode::from_str("unknown_mode")
+        );
+    }
+
+    #[test]
+    fn terminal_desktop_notification_duration_and_sound_defaults_round_trip() {
+        let defaults = AppSettings::default();
+        assert_eq!(
+            TerminalDesktopNotificationDuration::Long,
+            defaults.terminal_desktop_notification_duration
+        );
+        assert!(defaults.terminal_desktop_notification_sound);
+
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({"locale": "zh-CN"}))
+            .expect("旧版设置应能反序列化");
+        assert_eq!(
+            TerminalDesktopNotificationDuration::Long,
+            legacy.terminal_desktop_notification_duration
+        );
+        assert!(legacy.terminal_desktop_notification_sound);
+
+        for (duration, sound) in [
+            (TerminalDesktopNotificationDuration::Long, true),
+            (TerminalDesktopNotificationDuration::Short, false),
+        ] {
+            let settings = AppSettings {
+                terminal_desktop_notification_duration: duration,
+                terminal_desktop_notification_sound: sound,
+                ..AppSettings::default()
+            };
+            let json =
+                serde_json::to_string(&settings).expect("应序列化终端桌面通知时长与声音设置");
+            let restored: AppSettings =
+                serde_json::from_str(&json).expect("应反序列化终端桌面通知时长与声音设置");
+            assert_eq!(duration, restored.terminal_desktop_notification_duration);
+            assert_eq!(sound, restored.terminal_desktop_notification_sound);
+            assert_eq!(
+                duration,
+                TerminalDesktopNotificationDuration::from_str(duration.as_str())
+            );
+        }
+
+        assert_eq!(
+            TerminalDesktopNotificationDuration::Long,
+            TerminalDesktopNotificationDuration::from_str("unknown_duration")
+        );
     }
 
     #[test]
@@ -4181,5 +5325,70 @@ mod tests {
 
         let legacy: AppSettings = serde_json::from_str("{}").expect("空对象也应可解析");
         assert_eq!(None, legacy.update_mirror);
+    }
+
+    #[test]
+    fn legacy_layout_migrates_once_to_global_navigation() {
+        for (legacy, expected) in [
+            ("card", ConnectionManagementView::Card),
+            ("list", ConnectionManagementView::List),
+            ("tree", ConnectionManagementView::Tree),
+            ("navigation", ConnectionManagementView::Card),
+        ] {
+            let value = serde_json::json!({"home_connection_layout": legacy});
+            let migrated = migrate_layout_settings(value).expect("迁移失败");
+            let settings: AppSettings = serde_json::from_value(migrated).expect("解析失败");
+            assert_eq!(AppLayout::GlobalNavigation, settings.app_layout);
+            assert_eq!(expected, settings.connection_management_view);
+        }
+    }
+
+    #[test]
+    fn unknown_layout_values_fall_back_without_resetting_management_view() {
+        let migrated = migrate_layout_settings(serde_json::json!({
+            "app_layout": "unknown",
+            "connection_management_view": "list"
+        }))
+        .unwrap();
+        assert_eq!(migrated["app_layout"], "global_navigation");
+        assert_eq!(migrated["connection_management_view"], "list");
+    }
+
+    #[test]
+    fn failed_settings_write_preserves_existing_file() {
+        let root = std::env::temp_dir().join(format!(
+            "navop-settings-failed-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        std::fs::write(&path, "original-settings").unwrap();
+        std::fs::create_dir(root.join(format!("settings.json.{}.tmp", std::process::id())))
+            .unwrap();
+
+        assert!(write_settings_atomically(&path, "new-settings").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original-settings");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_layout_does_not_change_when_management_view_changes() {
+        let value = serde_json::json!({
+            "home_connection_layout": "navigation",
+            "app_layout": "home_navigation",
+            "connection_management_view": "list"
+        });
+        let migrated = migrate_layout_settings(value).expect("迁移失败");
+        let settings: AppSettings = serde_json::from_value(migrated).expect("解析失败");
+        assert_eq!(AppLayout::HomeNavigation, settings.app_layout);
+        assert_eq!(
+            ConnectionManagementView::List,
+            settings.connection_management_view
+        );
+        assert_eq!(260.0, settings.resource_widths["connections"]);
     }
 }

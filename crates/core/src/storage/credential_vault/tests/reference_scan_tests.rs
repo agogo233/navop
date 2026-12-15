@@ -35,6 +35,7 @@ pub(super) fn ssh_connection(id: i64) -> StoredConnection {
     StoredConnection::new_ssh(
         "SSH".to_string(),
         SshParams {
+            isolate_session: None,
             otp: None,
             remote_file: None,
             sftp_default_directory: None,
@@ -70,12 +71,15 @@ pub(super) fn ssh_connection(id: i64) -> StoredConnection {
                     password: String::new(),
                 },
                 credential_reference: Some(reference(id)),
+                mode: Default::default(),
+                bastion: None,
             }),
             proxy: Some(proxy(id)),
             os_id: None,
             icon: None,
             icon_file_path: None,
             account_expect: Default::default(),
+            proxy_command: None,
         },
         None,
     )
@@ -353,6 +357,8 @@ fn reference_scanner_finds_disabled_jump_server_reference() {
                 password: String::new(),
             },
             credential_reference: Some(reference(credential_id)),
+            mode: Default::default(),
+            bastion: None,
         });
         connection.params = serde_json::to_string(&params).expect("serialize SSH params");
     }

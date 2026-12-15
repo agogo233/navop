@@ -46,12 +46,12 @@ test("release packaging uses the navop executable on every platform", () => {
   const desktop = read("resources/linux/navop.desktop");
 
   assert.doesNotMatch(release, /binary: onetcli(?:\.exe)?/);
-  assert.match(release, /navop\.exe/);
+  assert.match(release, /\$binary = "\$product\.exe"/);
   assert.match(bundle, /BINARY_NAME="navop"/);
   assert.doesNotMatch(bundle, /generate-macos-icon\.sh/);
   assert.match(bundle, /Error: Icon file not found/);
   assert.match(plist, /<key>CFBundleExecutable<\/key>\s*<string>navop<\/string>/);
-  assert.match(desktop, /^Exec=navop %F$/m);
+  assert.match(desktop, /^Exec=navop %U$/m);
   assert.match(desktop, /^Icon=navop$/m);
   assert.match(desktop, /^StartupWMClass=navop$/m);
 });
@@ -127,6 +127,38 @@ test("installers register database, Markdown, and terminal recording file associ
   assert.match(release, /update-desktop-database \/usr\/share\/applications/);
 });
 
+test("installers register the jms:// JumpServer deep link", () => {
+  const plist = read("resources/macos/Info.plist");
+  const desktop = read("resources/linux/navop.desktop");
+  const wix = read("installer/windows/navop.wxs");
+
+  assert.match(plist, /<key>CFBundleURLTypes<\/key>/);
+  assert.match(
+    plist,
+    /<key>CFBundleURLSchemes<\/key>\s*<array><string>jms<\/string><\/array>/,
+  );
+  // 通用连接 scheme 只是「声明候选」，是否接管由设置开关决定（默认关闭）。
+  assert.match(plist, /<string>com\.onetcli\.app\.ssh<\/string>/);
+  assert.match(plist, /<string>com\.onetcli\.app\.sftp<\/string>/);
+  assert.match(plist, /<array><string>ssh<\/string><\/array>/);
+  assert.match(plist, /<array><string>sftp<\/string><\/array>/);
+  assert.match(plist, /<key>CFBundleTypeRole<\/key>\s*<string>Viewer<\/string>/);
+
+  assert.match(desktop, /^Exec=navop %U$/m);
+  assert.match(desktop, /^MimeType=.*x-scheme-handler\/jms;/m);
+
+  assert.match(wix, /<RegistryKey Root="HKCU" Key="Software\\Classes\\jms">/);
+  assert.match(wix, /<RegistryValue Name="URL Protocol" Type="string" Value="" \/>/);
+  assert.match(
+    wix,
+    /Value="&quot;\[INSTALLFOLDER\]navop\.exe&quot; &quot;%1&quot;"/,
+  );
+
+  // 独立产品（shell/data）不接管 jms://，避免抢占全量产品的深链接。
+  assert.doesNotMatch(read("resources/linux/navop-shell.desktop"), /jms/);
+  assert.doesNotMatch(read("resources/linux/navop-data.desktop"), /jms/);
+});
+
 test("renamed Linux packages replace legacy onetcli installations", () => {
   const release = read(".github/workflows/release.yml");
 
@@ -141,7 +173,7 @@ test("renamed Linux packages replace legacy onetcli installations", () => {
 test("Linux publishes one package per architecture plus a separate GPU dependency stack", () => {
   const release = read(".github/workflows/release.yml");
   const installZig = workflowStep(release, "Install Zig toolchain (Linux)");
-  const build = workflowStep(release, "Build release binary");
+  const build = workflowStep(release, "Build release binaries (Unix)");
   const verifyBaseline = workflowStep(release, "Verify Linux glibc baseline");
   const packageLinux = workflowStep(release, "Package (Linux)");
   const packageGpuStack = workflowStep(
@@ -166,19 +198,17 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   assert.doesNotMatch(release, /package-linux-portable|linux-portable-launcher/);
   assert.match(
     release,
-    /linux_x64='\{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest"[^']*"archive":"navop-x86_64-unknown-linux-gnu\.tar\.gz"[^']*"public_label":"linux-x64"[^']*\}'/,
+    /linux_x64='\{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","public_label":"linux-x64"[^']*\}'/,
   );
   assert.match(
     release,
-    /linux_arm64='\{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24\.04-arm"[^']*"archive":"navop-aarch64-unknown-linux-gnu\.tar\.gz"[^']*"public_label":"linux-arm64"[^']*\}'/,
+    /linux_arm64='\{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-24\.04-arm","public_label":"linux-arm64","artifact_suffix":"","arm_linux":true[^']*\}'/,
   );
   assert.match(
     release,
-    /all\)[\s\S]*?matrix="\$combined"/,
+    /all\)[\s\S]*?platforms=\(/,
   );
-  assert.match(release, /linux-x64\)\s*\n\s*full_matrix="\[\$linux_x64\]"\s*\n\s*standalone_matrix="\[\$shell_linux_x64,\$data_linux_x64\]"/);
-  assert.match(release, /linux-arm64\)\s*\n\s*full_matrix="\[\$linux_arm64\]"\s*\n\s*standalone_matrix=""/);
-  assert.match(release, /name: Build \(\$\{\{ matrix\.product \}\} \/ \$\{\{ matrix\.target \}\}\)/);
+  assert.match(release, /name: Build \(\$\{\{ matrix\.public_label \}\} \/ \$\{\{ matrix\.products \}\}\)/);
 
   // Zig is what lowers the C runtime requirement to glibc 2.28, so it now runs
   // for every Linux build rather than only for the retired portable variant.
@@ -201,7 +231,7 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   assert.match(build, /if \[ "\$\{\{ runner\.os \}\}" = "Linux" \]/);
   assert.match(
     build,
-    /cargo zigbuild[\s\S]*--release[\s\S]*-p \$\{\{ matrix\.product \}\}[\s\S]*--target "\$\{\{ matrix\.target \}\}\.2\.28"/,
+    /cargo zigbuild[\s\S]*?--release[\s\S]*?-p "\$product"[\s\S]*?--target "\$\{\{ matrix\.target \}\}\.2\.28"/,
   );
   // No platform drops the default feature set: `embedded-webview` is off in the
   // default set itself (see crates/navop_app/Cargo.toml), so the shape that gets published is
@@ -222,23 +252,23 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   assert.doesNotMatch(build, /extra_features/);
   assert.match(
     build,
-    /cargo build --release -p \$\{\{ matrix\.product \}\} --target "\$\{\{ matrix\.target \}\}"/,
+    /cargo build --release -p "\$product" --target "\$\{\{ matrix\.target \}\}"/,
   );
   assert.match(
     build,
-    /test -x "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}"/,
+    /for product in "\$\{products\[@\]\}"; do[\s\S]*?test -x "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{product\}"/,
   );
 
   assert.match(verifyBaseline, /if: runner\.os == 'Linux'/);
   assert.match(
     verifyBaseline,
-    /script\/check-linux-glibc-baseline\.sh[\s\S]*target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}[\s\S]*2\.28/,
+    /script\/check-linux-glibc-baseline\.sh[\s\S]*target\/\$\{\{ matrix\.target \}\}\/release\/\$\{binary\}"[\s\S]*2\.28/,
   );
 
   assert.match(packageLinux, /mkdir -p package\/usr\/bin/);
   assert.match(
     packageLinux,
-    /cp "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}" package\/usr\/bin\//,
+    /cp "target\/\$\{\{ matrix\.target \}\}\/release\/\$product" package\/usr\/bin\//,
   );
   assert.match(packageLinux, /--sort=name/);
   assert.match(packageLinux, /--numeric-owner/);
@@ -258,9 +288,9 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   assert.match(appPathsSource, /join\(app_path_names\(\)\.portable_marker\)\s*\.is_file\(\)/);
   assert.doesNotMatch(appPathsSource, /cfg\(windows\)/);
   assert.doesNotMatch(appPathsSource, /cfg\(target_os = "windows"\)/);
-  // 统一发布后 marker 名来自 matrix.portable_marker（源头是 identity.rs），
-  // 全量条目的值必须仍是 app_paths.rs 读的那个常量。
-  assert.match(packageLinux, /PORTABLE_MARKER_FILE="\$\{\{ matrix\.portable_marker \}\}"/);
+  // marker 由各产品 identity 决定，循环内用 "$product.portable" 生成；
+  // 全量产品的 marker 必须仍是 app_paths.rs 读的那个常量。
+  assert.match(packageLinux, /PORTABLE_MARKER_FILE="\$product\.portable"/);
   assert.match(
     read("crates/domain_api/src/identity.rs"),
     new RegExp(`portable_marker: "${markerFile}"`),
@@ -269,33 +299,32 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   assert.match(packageLinux, /mkdir -p portable-package/);
   assert.match(
     packageLinux,
-    /cp "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}" portable-package\//,
+    /cp "target\/\$\{\{ matrix\.target \}\}\/release\/\$product" portable-package\//,
   );
   assert.match(packageLinux, /: > "portable-package\/\$\{PORTABLE_MARKER_FILE\}"/);
   assert.match(
     packageLinux,
-    /-czf "\$\{PUBLIC_BASENAME\}-portable\.tar\.gz" \\\n\s+-C portable-package \./,
+    /-czf "\$\{public_basename\}-portable\.tar\.gz" \\\n\s+-C portable-package \./,
   );
   // Reusing the release binary is the whole point: no second compilation.
   assert.doesNotMatch(packageLinux, /cargo (?:zig)?build/);
   assert.match(
     release,
-    /\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}-portable\.tar\.gz/,
+    /navop-\*-\$\{\{ matrix\.public_label \}\}-portable\.tar\.gz/,
   );
-  // The Windows portable ZIP ships the same contract: the marker name now
-  // arrives via matrix.portable_marker, whose full-product value must still
-  // equal the Rust constant both platforms read.
+  // The Windows portable ZIP ships the same contract: each product loop uses
+  // "$product.portable", and the full-product name equals the Rust constant.
   assert.match(
     release,
-    /Set-Content -Path "portable-package\/\$\{\{ matrix\.portable_marker \}\}"/,
+    /Set-Content -Path "portable-package\/\$product\.portable"/,
   );
 
   // The dependency stack is a second asset for the same target, built against
   // the same glibc 2.28 baseline, and published under the versioned public name.
-  assert.match(packageGpuStack, /if: runner\.os == 'Linux'/);
+  assert.match(packageGpuStack, /if: matrix\.has_full && runner\.os == 'Linux'/);
   assert.match(
     packageGpuStack,
-    /script\/package-linux-gpu-stack-docker\.sh[\s\S]*--binary "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}"[\s\S]*--target "\$\{\{ matrix\.target \}\}"[\s\S]*--output dist-gpu-stack/,
+    /script\/package-linux-gpu-stack-docker\.sh[\s\S]*--binary "target\/\$\{\{ matrix\.target \}\}\/release\/navop"[\s\S]*--target "\$\{\{ matrix\.target \}\}"[\s\S]*--output dist-gpu-stack/,
   );
   assert.match(
     packageGpuStack,
@@ -303,7 +332,7 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   );
   assert.match(
     release,
-    /\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}-gpu-stack\.tar\.gz/,
+    /navop-\*-\$\{\{ matrix\.public_label \}\}-gpu-stack\.tar\.gz/,
   );
 
   // deb / rpm / AppImage are built for every Linux target. dpkg, rpm and
@@ -311,7 +340,7 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   // derived from the matrix target instead of being hard-coded to x86_64.
   assert.match(
     packageInstallers,
-    /if: matrix\.product == 'navop' && runner\.os == 'Linux'/,
+    /if: matrix\.has_full && runner\.os == 'Linux'/,
   );
   assert.match(
     packageInstallers,
@@ -347,7 +376,7 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   );
   assert.match(
     installDeps,
-    /if: matrix\.product == 'navop' && runner\.os == 'Linux'/,
+    /if: matrix\.has_full && runner\.os == 'Linux'/,
   );
   assert.match(installDeps, /sudo apt-get install -y rpm/);
 
@@ -355,7 +384,7 @@ test("Linux publishes one package per architecture plus a separate GPU dependenc
   // v4 refuses two jobs writing the same artifact in one run.
   assert.match(
     uploadInstallers,
-    /if: matrix\.product == 'navop' && runner\.os == 'Linux'/,
+    /if: matrix\.has_full && runner\.os == 'Linux'/,
   );
   assert.match(
     uploadInstallers,
@@ -423,7 +452,7 @@ test("the embedded webview is an opt-in feature on every platform", () => {
   // host must ask for `default-features = false` and list the modules it wants.
   assert.match(
     mainCargo,
-    /nsh-host = \[\s*"universal-plugins\/nsh-host"\s*\]\s*nsh-db = \[\s*"nsh-host",\s*"universal-plugins\/nsh-db"\s*\]\s*nsh-terminal = \[\s*"nsh-host",\s*"universal-plugins\/nsh-terminal"\s*\]/,
+    /nsh-host = \[\s*"universal-plugins\/nsh-host",\s*"json_view\/nsh-native"\s*\]\s*nsh-db = \[\s*"nsh-host",\s*"universal-plugins\/nsh-db"\s*\]\s*nsh-terminal = \[\s*"nsh-host",\s*"universal-plugins\/nsh-terminal"\s*\]/,
   );
   assert.match(
     universalPluginsCargo,
@@ -460,13 +489,13 @@ test("no release build enables the embedded webview, while the opt-in path still
   // the default set (see crates/navop_app/Cargo.toml), so all three platforms publish the same
   // shape and there is no per-platform list to keep in sync.
   assert.doesNotMatch(release, /--features[^\n]*embedded-webview/);
-  const build = workflowStep(release, "Build release binary");
+  const build = workflowStep(release, "Build release binaries (Unix)");
   assert.doesNotMatch(build, /--no-default-features/);
   assert.doesNotMatch(build, /--features[^\n]*embedded-webview/);
   assert.doesNotMatch(build, /--features[^\n]*wasm-components/);
   assert.match(
     build,
-    /cargo zigbuild[\s\S]*--release[\s\S]*-p \$\{\{ matrix\.product \}\}[\s\S]*--target "\$\{\{ matrix\.target \}\}\.2\.28"/,
+    /cargo zigbuild[\s\S]*?--release[\s\S]*?-p "\$product"[\s\S]*?--target "\$\{\{ matrix\.target \}\}\.2\.28"/,
   );
 
   // Windows 32-bit is the one platform that has to name features explicitly (it
@@ -474,7 +503,7 @@ test("no release build enables the embedded webview, while the opt-in path still
   // shell-plugins" instead of growing a webview back in.
   assert.match(
     release,
-    /--features", "wasm-components,windows-native-rdp"\)/,
+    /--features", "navop\/wasm-components,navop\/windows-native-rdp"\)/,
   );
 
   // `cargo test --all` compiles the default set, meaning the half of the code
@@ -845,38 +874,19 @@ test("Windows application builds include the native RDP backend", () => {
   )?.[0];
 
   assert.ok(releaseWindowsBuild, "missing Windows release binary build step");
-  for (const target of [
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-  ]) {
-    assert.match(
-      release,
-      new RegExp(
-        `"target":"${target}"[^']*"windows_native_rdp":false`,
-      ),
-    );
-  }
-  for (const target of [
-    "x86_64-pc-windows-msvc",
-    "i686-pc-windows-msvc",
-  ]) {
-    assert.match(
-      release,
-      new RegExp(
-        `"target":"${target}"[^']*"windows_native_rdp":true`,
-      ),
-    );
-  }
+  // native RDP 只由全量产品的 Windows 构建通过 navop/feature 启用；
+  // 独立产品逐包编译，不受全量 feature 影响。
+  assert.doesNotMatch(release, /"windows_native_rdp"/);
+  assert.match(
+    releaseWindowsBuild,
+    /if \(\$product -ne "navop"\)[\s\S]*?@\("--no-default-features", "--features", "navop\/wasm-components,navop\/windows-native-rdp"\)/,
+  );
   assert.match(
     releaseWindowsBuild,
     /if: runner\.os == 'Windows'/,
   );
-  assert.match(
-    releaseWindowsBuild,
-    /"windows-native-rdp"/,
-  );
+  assert.doesNotMatch(releaseWindowsBuild, /"windows_native_rdp"/);
+  assert.match(releaseWindowsBuild, /"navop\/windows-native-rdp"/);
   assert.match(
     releaseWindowsBuild,
     /--target \$target/,
@@ -886,6 +896,15 @@ test("Windows application builds include the native RDP backend", () => {
     /- name: Configure MSVC environment[\s\S]*?if: runner\.os == 'Windows'[\s\S]*?uses: ilammy\/msvc-dev-cmd@v1[\s\S]*?arch: \$\{\{ matrix\.windows_arch \}\}/,
   );
   assert.match(releaseWindowsBuild, /VCToolsInstallDir/);
+  assert.doesNotMatch(releaseWindowsBuild, /\$packages|@packages/);
+  assert.match(
+    releaseWindowsBuild,
+    /foreach \(\$product in \$products\) \{[\s\S]*?cargo build `[\s\S]*?-p \$product `/,
+  );
+  assert.match(
+    releaseWindowsBuild,
+    /Test-Path -LiteralPath \$binary -PathType Leaf/,
+  );
 });
 
 test("Windows release publishes versioned Win32 artifacts while preserving updater metadata", () => {
@@ -896,20 +915,20 @@ test("Windows release publishes versioned Win32 artifacts while preserving updat
   assert.match(release, /- windows-x86/);
   assert.match(
     release,
-    /windows_x86='\{"target":"i686-pc-windows-msvc"[^']*"archive":"navop-i686-pc-windows-msvc\.zip"[^']*"public_label":"win32"[^']*"windows_arch":"x86"/,
+    /windows_x86='\{"target":"i686-pc-windows-msvc","os":"windows-latest","public_label":"win32","artifact_suffix":"","arm_linux":false,"windows_arch":"x86"[^']*\}'/,
   );
   assert.match(
     release,
-    /all\)[\s\S]*?matrix="\$combined"/,
+    /all\)[\s\S]*?platforms=\(/,
   );
   assert.match(
     release,
-    /\$\{env:PUBLIC_BASENAME\}-portable\.zip/,
+    /\$publicBasename-portable\.zip/,
   );
   assert.match(release, /-arch \$\{\{ matrix\.windows_arch \}\}/);
   assert.match(release, /\$\{env:PUBLIC_BASENAME\}\.msi/);
   assert.match(release, /\$\{env:PUBLIC_BASENAME\}\.exe/);
-  assert.match(release, /PUBLIC_BASENAME=\$\{\{ matrix\.product \}\}-\$\{VERSION#v\}-\$\{\{ matrix\.public_label \}\}/);
+  assert.match(release, /PUBLIC_BASENAME=navop-\$\{VERSION#v\}-\$\{\{ matrix\.public_label \}\}/);
 
   assert.match(upload, /navop-i686-pc-windows-msvc\.zip/);
   assert.match(
@@ -974,46 +993,37 @@ test("Windows release keeps the legacy ZIP standard and publishes portable separ
   ];
 
   assert.match(release, /portable-package/);
-  assert.match(release, /navop\.portable/);
+  assert.match(release, /portable-package\/\$product\.portable/);
   assert.match(
     release,
-    /Set-Content -Path "portable-package\/\$\{\{ matrix\.portable_marker \}\}"/,
+    /Set-Content -Path "portable-package\/\$product\.portable"/,
   );
   assert.doesNotMatch(
     release,
     /"package\/navop\.portable"/,
   );
-  assert.match(release, /-d SourceDir=.*\\package/);
+  assert.match(release, /-d SourceDir="\$\{\{ github\.workspace \}\}\\product-package\\navop"/);
   assert.doesNotMatch(release, /-d SourceDir=.*portable-package/);
   assert.match(
     release,
-    /Compress-Archive -Path "package\/\*" -DestinationPath "\$\{\{ matrix\.archive \}\}"/,
+    /Compress-Archive -Path "\$stageDir\/\*" -DestinationPath "\$archive"/,
   );
   assert.match(
     release,
-    /Compress-Archive -Path "portable-package\/\*" -DestinationPath "\$\{env:PUBLIC_BASENAME\}-portable\.zip"/,
+    /Compress-Archive -Path "portable-package\/\*" -DestinationPath "\$publicBasename-portable\.zip"/,
   );
-  assert.match(release, /navop-x86_64-pc-windows-msvc\.zip/);
+  assert.match(release, /\$archive = "\$product-\$\{\{ matrix\.target \}\}\.zip"/);
   assert.match(
     release,
-    /windows_x64='\{"target":"x86_64-pc-windows-msvc"[^']*"archive":"navop-x86_64-pc-windows-msvc\.zip"/,
-  );
-  assert.match(
-    release,
-    /name: \$\{\{ matrix\.product \}\}-\$\{\{ matrix\.public_label \}\}-packages/,
+    /windows_x64='\{"target":"x86_64-pc-windows-msvc","os":"windows-latest","public_label":"windows-x64"/,
   );
   assert.match(
     release,
-    /\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}-portable\.zip/,
+    /name: release-\$\{\{ matrix\.public_label \}\}\$\{\{ matrix\.artifact_suffix \}\}-packages/,
   );
-  assert.match(
-    release,
-    /\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}\.msi/,
-  );
-  assert.match(
-    release,
-    /\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}\.exe/,
-  );
+  assert.match(release, /navop-\*-\$\{\{ matrix\.public_label \}\}-portable\.zip/);
+  assert.match(release, /navop-\*-\$\{\{ matrix\.public_label \}\}\.msi/);
+  assert.match(release, /navop-\*-\$\{\{ matrix\.public_label \}\}\.exe/);
   for (const [guide, installerLabel] of [
     [installGuides[0], /EXE 安装包/],
     [installGuides[1], /\*\*Installer:\*\*/],
@@ -1226,7 +1236,7 @@ test("Each product ships its own icon on every platform", () => {
     /\[string\]\$IconPath = "resources\/windows\/navop\.ico"/,
   );
   assert.ok(
-    release.includes("\\resources\\windows\\${{ matrix.product }}.ico"),
+    release.includes("\\resources\\windows\\$product.ico"),
     "standalone Windows installer must pass the product icon",
   );
 });
@@ -1237,12 +1247,12 @@ test("GitHub and R2 publish every installer while the updater manifest remains c
 
   assert.match(
     release,
-    /name: \$\{\{ matrix\.product \}\}-\$\{\{ matrix\.public_label \}\}-packages[\s\S]*?\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}\.msi/,
+    /name: release-\$\{\{ matrix\.public_label \}\}\$\{\{ matrix\.artifact_suffix \}\}-packages[\s\S]*?navop-\*-\$\{\{ matrix\.public_label \}\}\.msi/,
   );
   assert.match(release, /new_files=\(artifacts\/navop-\* artifacts\/navop_\*\)/);
   // Every asset, including the Linux GPU dependency stack, is matched by the
   // release globs rather than being enumerated by hand.
-  assert.match(release, /\$\{\{ matrix\.product \}\}-\*-\$\{\{ matrix\.public_label \}\}-gpu-stack\.tar\.gz/);
+  assert.match(release, /navop-\*-\$\{\{ matrix\.public_label \}\}-gpu-stack\.tar\.gz/);
   assert.match(upload, /--pattern "navop-\*"/);
   assert.match(upload, /--pattern "navop_\*"/);
   assert.match(upload, /release_files=\(artifacts\/navop-\* artifacts\/navop_\*\)/);
@@ -2008,13 +2018,15 @@ test("Windows release validates the MSI installer with the shared validator", ()
   assert.match(validator, /\$value = \[string\]\$record\.StringData\(1\)/);
 });
 
-test("release builds use fat LTO with panic=abort and a flat 180min timeout", () => {
+test("release builds use fat LTO with panic=abort and a 360min platform timeout", () => {
   const release = read(".github/workflows/release.yml");
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_LTO:\s/m);
   assert.doesNotMatch(release, /^\s+CARGO_PROFILE_RELEASE_CODEGEN_UNITS:\s/m);
   assert.match(release, /export CARGO_PROFILE_RELEASE_LTO=thin/);
   assert.match(release, /export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16/);
-  assert.match(release, /timeout-minutes: 180/);
+  // 托管 macOS runner 冷缓存下全量产品要 4 小时以上（v0.26.3 的 macos-x64
+  // 实测 4h08），300 分钟会直接掐掉构建，所以留到 360 分钟这个硬上限。
+  assert.match(release, /timeout-minutes: 360/);
 
   const cargo = read("Cargo.toml");
   assert.match(cargo, /\[profile\.release\][\s\S]*?lto = "fat"/);
@@ -2050,7 +2062,7 @@ test("release builds are cacheable and individually repairable", () => {
   assert.match(trigger, /-f platform=all/);
   assert.match(
     release,
-    /all\)[\s\S]*?matrix="\$combined"/,
+    /all\)[\s\S]*?platforms=\(/,
   );
   assert.equal(fs.existsSync(".github/workflows/build-arm-linux.yml"), false);
 });
@@ -2166,7 +2178,10 @@ test("Windows 产物由宿主自己内嵌 Common-Controls v6 清单", () => {
   // 发布流程必须在打包前校验真实产物（静态检查拦不住「清单被上游吃掉」这类回归）。
   const validateStep = workflowStep(release, "Validate Windows executable manifest");
   assert.match(validateStep, /node script\/validate-windows-exe\.mjs/);
-  assert.match(validateStep, /\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}/);
+  assert.match(
+    validateStep,
+    /foreach \(\$product in "\$\{\{ matrix\.products \}\}"\.Split[\s\S]*?release\/\$product\.exe/,
+  );
   assert.ok(
     release.indexOf("- name: Validate Windows executable manifest") >
       release.indexOf("- name: Build release binary (Windows)"),
@@ -2252,26 +2267,38 @@ test("standalone products ship their own Linux desktop identity and portable mar
 test("unified release workflow builds Shell and Data on every primary platform", () => {
   const release = read(".github/workflows/release.yml");
 
-  // 独立产品不再有专属工作流：release.yml 的矩阵直接携带 navop-shell /
-  // navop-data 条目，复用与全量一致的构建、打包与上传步骤。
-  assert.match(release, /"product":"navop-shell"/);
-  assert.match(release, /"product":"navop-data"/);
-  assert.match(release, /"archive":"navop-shell-aarch64-apple-darwin\.tar\.gz"/);
-  assert.match(release, /"archive":"navop-data-x86_64-pc-windows-msvc\.zip"/);
+  // 除两个 macOS 平台外层内各平台只用一个 runner，各产品串行调用 Cargo、复用
+  // target/sccache；macOS 冷缓存下串行编译会超过托管 runner 上限，才按产品拆成
+  // 三个并行 job。products 不含空格 bundle 名，因此矩阵仍可紧凑地表示为单行 JSON。
+  assert.match(release, /all_products="navop navop-shell navop-data"/);
+  assert.match(release, /standalone_products="navop-shell navop-data"/);
   assert.match(
     release,
-    /script\/bundle-macos\.sh \$\{\{ matrix\.target \}\} \$\{\{ matrix\.product \}\}/,
+    /platforms=\("\$macos_arm64_navop" "\$macos_arm64_shell" "\$macos_arm64_data" "\$macos_x64_navop" "\$macos_x64_shell" "\$macos_x64_data"/,
   );
+  const macosStep = workflowStep(release, "Create macOS app bundles and packages");
   assert.match(
-    release,
-    /script\/package-linux-product\.sh "\$\{\{ matrix\.product \}\}"/,
+    macosStep,
+    /for product in \$\{\{ matrix\.products \}\}; do\n\s+script\/bundle-macos\.sh "\$\{\{ matrix\.target \}\}" "\$product"/,
   );
+  const linuxStep = workflowStep(release, "Package (Linux)");
   assert.match(
-    release,
-    /cargo build --release -p \$\{\{ matrix\.product \}\} --target "\$\{\{ matrix\.target \}\}"/,
+    linuxStep,
+    /script\/package-linux-product\.sh "\$product" "\$\{\{ matrix\.target \}\}"/,
   );
-  // 独立产品产物用自身前缀发布，与全量并列。
-  assert.match(release, /PUBLIC_BASENAME=\$\{\{ matrix\.product \}\}-\$\{VERSION#v\}-\$\{\{ matrix\.public_label \}\}/);
+  const unixBuild = workflowStep(release, "Build release binaries (Unix)");
+  assert.match(unixBuild, /read -r -a products/);
+  assert.match(unixBuild, /for product in "\$\{products\[@\]\}"; do/);
+  assert.doesNotMatch(unixBuild, /packages|\$\{packages\[@\]\}/);
+  assert.equal(
+    unixBuild.match(/cargo (?:zigbuild|build)\b/g)?.length,
+    2,
+    "Linux zigbuild 与原生 Unix 命令模板各出现一次，实际在产品循环内分别执行",
+  );
+  assert.match(unixBuild, /cargo build --release -p "\$product" --target "\$\{\{ matrix\.target \}\}"/);
+  // 公开产物名保持 {product}-{version}-{label}，与历史发布兼容。
+  assert.match(macosStep, /public_basename="\$\{product\}-\$\{ONETCLI_VERSION\}-\$\{\{ matrix\.public_label \}\}"/);
+  assert.match(release, /path: updater-artifacts\/\*/);
   assert.equal(
     fs.existsSync(".github/workflows/standalone-products.yml"),
     false,
@@ -2304,18 +2331,14 @@ test("unified release workflow builds Windows installers for both products", () 
 
   // 独立产品在 Windows 上走 build-product-installer.ps1（与原
   // standalone-products.yml 相同的入口），全量仍走 navop.wxs 那套。
+  const installerStep = workflowStep(release, "Build Windows product installers");
   assert.match(
-    release,
-    /"product":"navop-shell","binary":"navop-shell\.exe","archive":"navop-shell-x86_64-pc-windows-msvc\.zip"/,
+    installerStep,
+    /foreach \(\$product in "\$\{\{ matrix\.products \}\}"\.Split/,
   );
   assert.match(
-    release,
-    /"product":"navop-data","binary":"navop-data\.exe","archive":"navop-data-x86_64-pc-windows-msvc\.zip"/,
-  );
-  assert.match(release, /build-product-installer\.ps1/);
-  assert.match(
-    release,
-    /-Product "\$\{\{ matrix\.product \}\}"[\s\S]*?-Version "\$env:ONETCLI_VERSION"/,
+    installerStep,
+    /-Product "\$product"[\s\S]*?-Version "\$env:ONETCLI_VERSION"/,
   );
 
   // CI 传的 -OutDir 是绝对路径（${{ github.workspace }}\dist-product），
@@ -2325,12 +2348,12 @@ test("unified release workflow builds Windows installers for both products", () 
   assert.doesNotMatch(script, /\$resolvedOutDir = Join-Path \$repoRoot \$OutDir/);
 });
 
-test("release matrix keeps spaces inside macOS bundle names", () => {
+test("release matrix splits each macOS platform into one runner per product", () => {
   const release = read(".github/workflows/release.yml");
   const step = workflowStep(release, "Resolve platform matrix");
 
-  // 拼接矩阵时不能把空格当分隔符：`bundle_name` 里带空格（"Navop Shell"），
-  // 用 `tr ' ' ','` 会拼出 `Navop,Shell`，macOS 打包步骤随后 `tar` 找不到 .app。
+  // 产品列表以空格分隔，Cargo 参数和制品循环都显式分词；矩阵本身
+  // 仍是单行 JSON，不包含会被 `tr ' ' ','` 拆坏的 bundle 名称。
   assert.doesNotMatch(step, /\| tr ' ' ','/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "navop-matrix-"));
@@ -2351,24 +2374,172 @@ test("release matrix keeps spaces inside macOS bundle names", () => {
   const scriptPath = path.join(dir, "matrix.sh");
   fs.writeFileSync(scriptPath, script);
 
-  const result = spawnSync("bash", [scriptPath], {
-    env: {
-      ...process.env,
-      RELEASE_PLATFORM: "all",
-      RELEASE_PRODUCTS: "all",
-      GITHUB_OUTPUT: output,
-    },
-    encoding: "utf8",
-  });
-  assert.equal(result.status, 0, result.stderr);
+  const resolve = (products, platform = "all") => {
+    fs.writeFileSync(output, "");
+    const result = spawnSync("bash", [scriptPath], {
+      env: {
+        ...process.env,
+        RELEASE_PLATFORM: platform,
+        RELEASE_PRODUCTS: products,
+        GITHUB_OUTPUT: output,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const entry = fs.readFileSync(output, "utf8").match(/^matrix=(.*)$/m);
+    assert.ok(entry, "matrix output is missing");
+    return JSON.parse(entry[1]);
+  };
 
-  const entry = fs.readFileSync(output, "utf8").match(/^matrix=(.*)$/m);
-  assert.ok(entry, "matrix output is missing");
-  const matrix = JSON.parse(entry[1]);
-  assert.equal(matrix.length, 14);
+  const matrix = resolve("all");
+  // 两个 macOS 平台冷缓存下三个产品串行都逼近托管 runner 时间上限，所以 arm64
+  // 与 x64 各自拆成三个只编单个产品的 job；其余平台仍是一个 runner 串行编三个产品。
+  assert.equal(matrix.length, 10);
   assert.deepEqual(
-    [...new Set(matrix.map((item) => item.bundle_name))].sort(),
-    ["Navop", "Navop Data", "Navop Shell"],
+    matrix.map((item) => item.public_label),
+    [
+      "macos-arm64",
+      "macos-arm64",
+      "macos-arm64",
+      "macos-x64",
+      "macos-x64",
+      "macos-x64",
+      "linux-x64",
+      "linux-arm64",
+      "windows-x64",
+      "win32",
+    ],
+  );
+  // 同一个 macOS 平台的三个 job，artifact 名必须互不相同，否则上传时互相覆盖。
+  for (const base of [0, 3]) {
+    assert.deepEqual(
+      matrix.slice(base, base + 3).map((item) => item.artifact_suffix),
+      ["-navop", "-navop-shell", "-navop-data"],
+    );
+    for (const [offset, products] of [
+      [0, "navop"],
+      [1, "navop-shell"],
+      [2, "navop-data"],
+    ]) {
+      const item = matrix[base + offset];
+      assert.equal(item.products, products);
+      assert.equal(item.has_full, products === "navop");
+      assert.equal(item.has_standalone, products !== "navop");
+    }
+  }
+  for (const item of [matrix[6], matrix[8]]) {
+    assert.equal(item.products, "navop navop-shell navop-data");
+    assert.equal(item.has_full, true);
+    assert.equal(item.has_standalone, true);
+  }
+  for (const item of [matrix[7], matrix[9]]) {
+    assert.equal(item.products, "navop");
+    assert.equal(item.has_full, true);
+    assert.equal(item.has_standalone, false);
+  }
+
+  // 独立产品单独发布时不能在 linux-arm64 / win32 上退化出一个全量 job，
+  // 两个 macOS 平台也只保留 shell + data 两个 job。
+  const standalone = resolve("standalone");
+  assert.deepEqual(
+    standalone.map((item) => item.public_label),
+    [
+      "macos-arm64",
+      "macos-arm64",
+      "macos-x64",
+      "macos-x64",
+      "linux-x64",
+      "windows-x64",
+    ],
+  );
+  for (const item of standalone) {
+    assert.equal(item.has_full, false);
+    assert.equal(item.has_standalone, true);
+  }
+  for (const item of [standalone[4], standalone[5]]) {
+    assert.equal(item.products, "navop-shell navop-data");
+  }
+  assert.deepEqual(
+    standalone.slice(0, 4).map((item) => item.artifact_suffix),
+    ["-navop-shell", "-navop-data", "-navop-shell", "-navop-data"],
+  );
+  // 单平台修复：macos-x64 的 standalone 只跑两个独立产品，full 只跑全量那一个。
+  const standaloneX64 = resolve("standalone", "macos-x64");
+  assert.deepEqual(
+    standaloneX64.map((item) => item.artifact_suffix),
+    ["-navop-shell", "-navop-data"],
+  );
+  const fullX64 = resolve("full", "macos-x64");
+  assert.equal(fullX64.length, 1);
+  assert.equal(fullX64[0].products, "navop");
+  // full 模式不能重复编独立产品：每个平台只留全量那一个 job。
+  const full = resolve("full");
+  assert.deepEqual(
+    full.map((item) => item.public_label),
+    [
+      "macos-arm64",
+      "macos-x64",
+      "linux-x64",
+      "linux-arm64",
+      "windows-x64",
+      "win32",
+    ],
+  );
+  for (const item of full) {
+    assert.equal(item.products, "navop");
+    assert.equal(item.has_full, true);
+    assert.equal(item.has_standalone, false);
+  }
+  const standaloneRepair = resolve("standalone", "linux-x64");
+  assert.equal(standaloneRepair.length, 1);
+  assert.equal(standaloneRepair[0].products, "navop-shell navop-data");
+  assert.equal(standaloneRepair[0].has_full, false);
+  assert.equal(standaloneRepair[0].has_standalone, true);
+  const fullOnly = resolve("full", "linux-arm64");
+  assert.equal(fullOnly[0].products, "navop");
+  assert.equal(fullOnly[0].has_full, true);
+  assert.equal(fullOnly[0].has_standalone, false);
+});
+
+test("standalone matrix entries cannot enter full-product packaging steps", () => {
+  const release = read(".github/workflows/release.yml");
+  assert.doesNotMatch(release, /contains\(matrix\.products/);
+
+  const fullSteps = [
+    ["Package Linux GPU dependency stack", "Linux"],
+    ["Install Linux packaging dependencies", "Linux"],
+    ["Package Linux installers", "Linux"],
+    ["Build Windows installers", "Windows"],
+    ["Validate Windows MSI metadata", "Windows"],
+    ["Upload Linux installer artifacts", "Linux"],
+  ];
+  for (const [name, osName] of fullSteps) {
+    const condition = workflowStep(release, name).match(/^        if: (.+)$/m)?.[1];
+    assert.equal(
+      condition,
+      `matrix.has_full && runner.os == '${osName}'`,
+      `${name} must use the exact boolean full-product gate`,
+    );
+  }
+  assert.match(
+    workflowStep(release, "Build Windows product installers"),
+    /^        if: runner\.os == 'Windows' && matrix\.has_standalone$/m,
+  );
+});
+
+test("Windows installers read each product's own staging directory", () => {
+  const release = read(".github/workflows/release.yml");
+  const packaging = workflowStep(release, "Package (Windows)");
+  assert.match(packaging, /\$stageDir = "product-package\/\$product"/);
+  // 全量 WiX 不能指向被后续独立产品覆盖的目录。
+  assert.match(
+    release,
+    /-d SourceDir="\$\{\{ github\.workspace \}\}\\product-package\\navop"/,
+  );
+  const productInstallers = workflowStep(release, "Build Windows product installers");
+  assert.match(
+    productInstallers,
+    /-SourceDir "\$\{\{ github\.workspace \}\}\\product-package\\\$product"/,
   );
 });
 
@@ -2380,13 +2551,33 @@ test("Windows build-shape checks run in a developer PowerShell", () => {
   // 于是 cargo check 编到 build script 时全挂（`/usr/bin/link: extra operand`）。
   // `shell:` 不支持 matrix 上下文（Unrecognized named-value: 'matrix'），
   // 所以 Windows 单独一步写死 pwsh，其余平台仍是 bash。
+  // 每个平台一个 runner 后，产品列表经 matrix.products 传进 runner，在 step 内循环。
+  const windowsShape = workflowStep(ci, "Check product build shapes (Windows)");
   assert.match(
-    ci,
-    /- name: Check the product build shape \(Windows\)\n\s+if: \$\{\{ matrix\.platform == 'windows' \}\}\n\s+shell: pwsh\n\s+run: cargo check --locked/,
+    windowsShape,
+    /if: \$\{\{ matrix\.platform == 'windows' \}\}\n\s+env:\n\s+PRODUCTS: \$\{\{ matrix\.products \}\}/,
+  );
+  assert.match(windowsShape, /shell: pwsh/);
+  assert.match(
+    windowsShape,
+    /\$env:PRODUCTS\.Split\(" ", \[StringSplitOptions\]::RemoveEmptyEntries\)/,
   );
   assert.match(
-    ci,
-    /- name: Check the product build shape\n\s+if: \$\{\{ matrix\.platform != 'windows' \}\}\n\s+shell: bash\n/,
+    windowsShape,
+    /cargo check --locked -p \$product --target \$env:TARGET @cargoArgs/,
+  );
+  assert.match(windowsShape, /if \(\$exitCode -ne 0\)/);
+
+  const unixShape = workflowStep(ci, "Check product build shapes (Unix)");
+  assert.match(
+    unixShape,
+    /if: \$\{\{ matrix\.platform != 'windows' \}\}\n\s+env:\n\s+PRODUCTS: \$\{\{ matrix\.products \}\}/,
+  );
+  assert.match(unixShape, /shell: bash/);
+  assert.match(unixShape, /read -r -a products <<< "\$PRODUCTS"/);
+  assert.match(
+    unixShape,
+    /cargo check --locked -p "\$product" --target "\$\{\{ matrix\.target \}\}"/,
   );
   assert.doesNotMatch(ci, /shell: \$\{\{ matrix\./);
 });

@@ -10,8 +10,8 @@ use crate::connection::{DbConnection, DbError};
 use crate::duckdb::DuckDbConnection;
 use crate::executor::SqlResult;
 use crate::import_export::{
-    ExportConfig, ExportProgressSender, ExportResult, ImportConfig, ImportProgressSender,
-    ImportResult,
+    ExportConfig, ExportProgressSender, ExportResult, ImportAtomicity, ImportConfig,
+    ImportProgressSender, ImportResult,
 };
 use crate::manifest_helpers::{DatabaseActionDescriptorExt, action, action_with_scope, field, tab};
 use crate::plugin::{
@@ -503,6 +503,10 @@ fn build_duckdb_ui_manifest() -> DatabaseUiManifest {
         .unwrap_or_else(|_| "onetcli_default.duckdb".to_string());
 
     DatabaseUiManifest {
+        capabilities: DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        },
         forms: vec![
             duckdb_connection_form(&default_db_path),
             duckdb_database_form(false),
@@ -821,12 +825,19 @@ fn parse_index_columns_from_sql(sql: &str) -> Vec<String> {
 
 #[async_trait]
 impl DatabasePlugin for DuckDbPlugin {
+    fn import_atomicity(&self) -> ImportAtomicity {
+        ImportAtomicity::Atomic
+    }
+
     fn name(&self) -> DatabaseType {
         DatabaseType::DuckDB
     }
 
     fn capabilities(&self) -> DatabaseCapabilities {
-        DatabaseUiCapabilities::default()
+        DatabaseUiCapabilities {
+            supports_multi_row_values: true,
+            ..DatabaseUiCapabilities::default()
+        }
     }
 
     fn ui_manifest(&self) -> DatabaseUiManifest {

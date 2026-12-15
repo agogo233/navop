@@ -8,6 +8,9 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod connection_forms;
 mod connection_openers;
 mod lifecycle;
+
+/// 应用级 SSH 会话共享服务获取口（见 [`lifecycle`]）。
+pub use lifecycle::ssh_session_service;
 #[cfg(feature = "nsh-host")]
 mod native_terminal;
 mod recording;
@@ -287,8 +290,11 @@ impl TabOpener for TerminalTabOpener {
             return false;
         };
         let settings = AppSettings::global(cx);
-        let config = match profile.as_ref() {
-            None => local_config_from_settings(settings, None),
+        let (config, profile_title) = match profile.as_ref() {
+            None => (
+                local_config_from_settings(settings, None),
+                local_terminal_profile_title_from_settings(settings),
+            ),
             Some(descriptor) => match descriptor.kind {
                 domain_api::TerminalProfileKind::Custom => {
                     let custom = descriptor.id.as_deref().and_then(|id| {
@@ -302,23 +308,30 @@ impl TabOpener for TerminalTabOpener {
                         home.notify(NotifyLevel::Error, "自定义本地终端配置不存在", window, cx);
                         return false;
                     };
-                    terminal::local_config_from_custom_profile(custom, None)
+                    let title = (!custom.name.trim().is_empty()).then(|| custom.name.trim().to_string());
+                    (terminal::local_config_from_custom_profile(custom, None), title)
                 }
                 domain_api::TerminalProfileKind::Wsl => match descriptor.id.as_deref() {
-                    Some(distro) if cfg!(target_os = "windows") => {
-                        terminal::local_config_for_wsl_distro(distro)
-                    }
-                    _ => local_config_from_settings_with_profile(
-                        settings,
-                        local_profile_kind(descriptor.kind),
-                        None,
+                    Some(distro) if cfg!(target_os = "windows") => (
+                        terminal::local_config_for_wsl_distro(distro),
+                        Some(distro.trim().to_string()).filter(|s| !s.is_empty()),
+                    ),
+                    _ => (
+                        local_config_from_settings_with_profile(
+                            settings,
+                            local_profile_kind(descriptor.kind),
+                            None,
+                        ),
+                        local_terminal_kind_title(local_profile_kind(descriptor.kind)),
                     ),
                 },
-                kind => local_config_from_settings_with_profile(
-                    settings,
-                    local_profile_kind(kind),
-                    None,
-                ),
+                kind => {
+                    let local_kind = local_profile_kind(kind);
+                    (
+                        local_config_from_settings_with_profile(settings, local_kind, None),
+                        local_terminal_kind_title(local_kind),
+                    )
+                }
             },
         };
         let config = match config {
@@ -338,10 +351,46 @@ impl TabOpener for TerminalTabOpener {
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
         let tab_id = format!("terminal-{timestamp}");
-        let tab_index = home.next_tab_index("Terminal", cx);
-        let view = cx.new(|cx| TerminalWorkspace::new_with_index(config, tab_index, window, cx));
+        let base_title = profile_title.as_deref().unwrap_or("Terminal");
+        let tab_index = home.next_tab_index(base_title, cx);
+        let view = cx.new(|cx| {
+            TerminalWorkspace::new_local_with_profile_title(
+                config,
+                profile_title,
+                tab_index,
+                window,
+                cx,
+            )
+        });
         let item = TabItem::from_dyn(tab_id, "home", Arc::new(view));
         home.open_tab_with_focus(item, window, cx)
+    }
+}
+
+fn local_terminal_profile_title_from_settings(settings: &AppSettings) -> Option<String> {
+    match settings.local_terminal_profile.kind {
+        one_core::settings::LocalTerminalProfileKind::Custom => settings
+            .local_terminal_profile
+            .selected_custom_profile()
+            .map(|profile| profile.name.trim().to_string())
+            .filter(|name| !name.is_empty()),
+        kind => local_terminal_kind_title(kind),
+    }
+}
+
+fn local_terminal_kind_title(kind: one_core::settings::LocalTerminalProfileKind) -> Option<String> {
+    use one_core::settings::LocalTerminalProfileKind;
+    match kind {
+        LocalTerminalProfileKind::System => None,
+        LocalTerminalProfileKind::PowerShell => Some("PowerShell".to_string()),
+        LocalTerminalProfileKind::Cmd => Some("CMD".to_string()),
+        LocalTerminalProfileKind::Wsl => Some("WSL".to_string()),
+        LocalTerminalProfileKind::GitBash => Some("Git Bash".to_string()),
+        LocalTerminalProfileKind::Zsh => Some("Zsh".to_string()),
+        LocalTerminalProfileKind::Bash => Some("Bash".to_string()),
+        LocalTerminalProfileKind::Fish => Some("Fish".to_string()),
+        LocalTerminalProfileKind::Nushell => Some("Nushell".to_string()),
+        LocalTerminalProfileKind::Custom => None,
     }
 }
 
@@ -512,8 +561,7 @@ impl ConnectionOpener for RemoteDesktopConnectionOpener {
         let Some(options) = remote_desktop_options(&connection, protocol) else {
             return true;
         };
-        let connection_id = connection.id.unwrap_or(0);
-        let tab_id = remote_desktop_tab_id(protocol, connection_id);
+        let tab_id = remote_desktop_tab_id(protocol, connection.id);
         let tab_index = home.next_tab_index(&connection.name, cx);
         let title = connection.name.clone();
         let tab_kind = remote_desktop_tab_kind(protocol);
@@ -560,8 +608,31 @@ fn remote_desktop_tab_kind(protocol: RemoteDesktopProtocol) -> &'static str {
     }
 }
 
-fn remote_desktop_tab_id(protocol: RemoteDesktopProtocol, connection_id: i64) -> String {
-    format!("{}-{}", remote_desktop_tab_kind(protocol), connection_id)
+/// 已保存的连接按 id 复用同一个标签页；JumpServer 深链接这类临时会话没有 id，
+/// 必须每次开新标签页，否则第二个资产会命中已有的 `rdp-0` 被并进第一条会话。
+fn remote_desktop_tab_id(protocol: RemoteDesktopProtocol, connection_id: Option<i64>) -> String {
+    let kind = remote_desktop_tab_kind(protocol);
+    match connection_id {
+        Some(connection_id) => format!("{kind}-{connection_id}"),
+        // 同一毫秒里连续点两个链接也会撞车，所以再叠一个进程内自增序号。
+        None => format!(
+            "{kind}-ephemeral-{}-{}",
+            unix_millis(),
+            next_ephemeral_seq()
+        ),
+    }
+}
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+fn next_ephemeral_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn port_forwarding_config(
@@ -659,17 +730,26 @@ mod tests {
     #[test]
     fn remote_desktop_tab_id_is_stable_per_connection_and_protocol() {
         assert_eq!(
-            remote_desktop_tab_id(RemoteDesktopProtocol::Rdp, 42),
+            remote_desktop_tab_id(RemoteDesktopProtocol::Rdp, Some(42)),
             "rdp-42"
         );
         assert_eq!(
-            remote_desktop_tab_id(RemoteDesktopProtocol::Vnc, 42),
+            remote_desktop_tab_id(RemoteDesktopProtocol::Vnc, Some(42)),
             "vnc-42"
         );
         assert_ne!(
-            remote_desktop_tab_id(RemoteDesktopProtocol::Rdp, 42),
-            remote_desktop_tab_id(RemoteDesktopProtocol::Vnc, 42)
+            remote_desktop_tab_id(RemoteDesktopProtocol::Rdp, Some(42)),
+            remote_desktop_tab_id(RemoteDesktopProtocol::Vnc, Some(42))
         );
+    }
+
+    #[test]
+    fn ephemeral_remote_desktop_sessions_get_a_fresh_tab_each_time() {
+        let first = remote_desktop_tab_id(RemoteDesktopProtocol::Rdp, None);
+        let second = remote_desktop_tab_id(RemoteDesktopProtocol::Rdp, None);
+        assert!(first.starts_with("rdp-ephemeral-"), "{first}");
+        assert_ne!(first, second);
+        assert_ne!(first, "rdp-0");
     }
 
     #[test]

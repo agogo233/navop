@@ -253,6 +253,30 @@ SSH:
     en: Key Path
     zh-CN: 密钥路径
     zh-HK: 密鑰路徑
+  export_public_key:
+    en: Copy public key
+    zh-CN: 复制公钥
+    zh-HK: 複製公鑰
+  export_public_key_need_path:
+    en: Pick a private key file first.
+    zh-CN: 请先选择私钥文件。
+    zh-HK: 請先選擇私鑰檔案。
+  export_public_key_copied:
+    en: Public key copied to the clipboard.
+    zh-CN: 公钥已复制到剪贴板。
+    zh-HK: 公鑰已複製到剪貼簿。
+  export_public_key_failed:
+    en: "Failed to read the public key: %{error}"
+    zh-CN: "读取公钥失败：%{error}"
+    zh-HK: "讀取公鑰失敗：%{error}"
+  key_path_select_file:
+    en: Select a local private key file
+    zh-CN: 选择本地私钥文件
+    zh-HK: 選擇本機私鑰檔案
+  username_missing_in_keychain:
+    en: This keychain entry has no username. Fill it in here.
+    zh-CN: 该钥匙串条目没有用户名，请在这里填写
+    zh-HK: 該鑰匙圈條目沒有使用者名稱，請在這裡填寫
   key_path_placeholder:
     en: Enter private key path
     zh-CN: 请输入私钥路径
@@ -498,11 +522,96 @@ SSH:
     en: Other
     zh-CN: 其他设置
     zh-HK: 其他設定
+  # 连接方式（基础信息）
+  connection_mode:
+    en: Connection Mode
+    zh-CN: 连接方式
+    zh-HK: 連接方式
+  connection_mode_direct:
+    en: Direct
+    zh-CN: 直连
+    zh-HK: 直連
+  connection_mode_jump:
+    en: Jump Server
+    zh-CN: 跳板机
+    zh-HK: 跳板機
+  connection_mode_bastion:
+    en: Bastion Direct
+    zh-CN: 堡垒机直连
+    zh-HK: 堡壘機直連
+  bastion_direct_hint:
+    en: The address, port, username and credentials above are the bastion login. The bastion proxies the session to the asset below; the login name is rendered as user#account#asset.
+    zh-CN: 上方地址、端口、用户名与认证即堡垒机登录信息，由堡垒机把会话代理到下方填写的资产；登录名按 用户名#账号#资产 渲染。
+    zh-HK: 上方地址、端口、用戶名與認證即堡壘機登錄信息，由堡壘機把會話代理到下方填寫的資產；登錄名按 用戶名#賬號#資產 渲染。
+  bastion_type:
+    en: Bastion Type
+    zh-CN: 堡垒机类型
+    zh-HK: 堡壘機類型
+  bastion_type_jumpserver:
+    en: JumpServer
+    zh-CN: JumpServer
+    zh-HK: JumpServer
+  bastion_type_h3c:
+    en: H3C SecPath Audit
+    zh-CN: H3C SecPath 运维审计
+    zh-HK: H3C SecPath 運維審計
+  bastion_direct_hint_h3c:
+    en: The address, port, username and credentials above are the H3C SecPath login. The bastion proxies the session to the asset below; the login name is rendered as user/asset-address/asset-account.
+    zh-CN: 上方地址、端口、用户名与认证即 H3C SecPath 运维审计登录信息，由堡垒机把会话代理到下方填写的资产；登录名按 用户名/资产地址/资产账号 渲染。
+    zh-HK: 上方地址、端口、用戶名與認證即 H3C SecPath 運維審計登錄信息，由堡壘機把會話代理到下方填寫的資產；登錄名按 用戶名/資產地址/資產賬號 渲染。
+  bastion_host:
+    en: Bastion Host
+    zh-CN: 堡垒机地址
+    zh-HK: 堡壘機地址
+  bastion_port:
+    en: Bastion Port
+    zh-CN: 堡垒机端口
+    zh-HK: 堡壘機端口
+  bastion_username:
+    en: Bastion Account
+    zh-CN: 堡垒机账号
+    zh-HK: 堡壘機賬號
+  bastion_password:
+    en: Bastion Password
+    zh-CN: 堡垒机密码
+    zh-HK: 堡壘機密碼
   # 跳板机相关
-  enable_jump_server:
-    en: Enable Jump Server
-    zh-CN: 启用跳板机
-    zh-HK: 啟用跳板機
+  jump_tab_enabled_hint:
+    en: Traffic is forwarded through the jump server (ProxyJump). Fill in the jump server below.
+    zh-CN: 当前连接方式为「跳板机」，流量经下方跳板机转发（ProxyJump）。
+    zh-HK: 當前連接方式為「跳板機」，流量經下方跳板機轉發（ProxyJump）。
+  jump_tab_bastion_hint:
+    en: Connection mode is Bastion Direct. The bastion login is configured in Basic Info, so the jump server settings below do not take effect.
+    zh-CN: 当前连接方式为「堡垒机直连」，堡垒机登录信息在「基本信息」中配置，下方跳板机设置不生效。
+    zh-HK: 當前連接方式為「堡壘機直連」，堡壘機登錄信息在「基本信息」中配置，下方跳板機設定不生效。
+  jump_tab_disabled_hint:
+    en: Connection mode is Direct. Choose "Jump Server" in Basic Info to enable the forwarding below. Filled settings are kept for later.
+    zh-CN: 当前连接方式为「直连」。如需经跳板机转发，请先在「基本信息」中选择「跳板机」；已填内容会保留备用。
+    zh-HK: 當前連接方式為「直連」。如需經跳板機轉發，請先在「基本信息」中選擇「跳板機」；已填內容會保留備用。
+  bastion_asset:
+    en: Bastion Asset ID
+    zh-CN: 堡垒机资产 ID
+    zh-HK: 堡壘機資產 ID
+  bastion_asset_address:
+    en: Asset Address
+    zh-CN: 资产地址
+    zh-HK: 資產地址
+  bastion_asset_placeholder:
+    en: Asset ID or address on the bastion host, e.g. 0e85eca7-... or 10.0.0.8
+    zh-CN: 堡垒机上的资产 ID 或地址，如 0e85eca7-... 或 10.0.0.8
+    zh-HK: 堡壘機上的資產 ID 或地址，如 0e85eca7-... 或 10.0.0.8
+  bastion_account:
+    en: Bastion Asset Account
+    zh-CN: 资产登录账号
+    zh-HK: 資產登錄賬號
+  bastion_account_h3c:
+    en: Asset Account
+    zh-CN: 资产账号
+    zh-HK: 資產賬號
+  bastion_account_placeholder:
+    en: Login account on the asset, e.g. root
+    zh-CN: 资产上的登录账号，如 root
+    zh-HK: 資產上的登錄賬號，如 root
   jump_host:
     en: Jump Host
     zh-CN: 跳板机地址
@@ -597,6 +706,18 @@ SSH:
     en: Proxy Password
     zh-CN: 代理密码
     zh-HK: 代理密碼
+  proxy_command:
+    en: ProxyCommand
+    zh-CN: ProxyCommand
+    zh-HK: ProxyCommand
+  proxy_command_placeholder:
+    en: e.g. cloudflared access tcp -T %h:%p
+    zh-CN: 例如 cloudflared access tcp -T %h:%p
+    zh-HK: 例如 cloudflared access tcp -T %h:%p
+  proxy_command_desc:
+    en: Runs a local command and uses its stdin/stdout as the SSH transport. %h and %p expand to the target host and port; when set, jump server and proxy settings are ignored.
+    zh-CN: 通过本机命令的 stdin/stdout 建立 SSH 连接，%h、%p 会替换成目标主机与端口；配置后忽略跳板机与代理设置。
+    zh-HK: 透過本機命令的 stdin/stdout 建立 SSH 連線，%h、%p 會替換成目標主機與連接埠；設定後忽略跳板機與代理設定。
   # 高级设置
   connect_timeout:
     en: Connect Timeout (s)
@@ -626,6 +747,14 @@ SSH:
     en: Skip the shell-integration probe and injection for this connection. Recommended for network devices (firewalls, switches) and industrial hosts that reject extra SSH channels. Loses prompt hook and command recording.
     zh-CN: 连接时跳过 Shell 集成探测与注入。建议网络设备（防火墙、交换机等仅允许单个 SSH 会话）和工控主机开启。将失去提示符感知与命令记录。
     zh-HK: 連線時跳過 Shell 整合探測與注入。建議網路設備（防火牆、交換器等僅允許單一 SSH 會話）和工控主機開啟。將失去提示符感知與命令記錄。
+  isolate_session:
+    en: Independent Connection per Tab
+    zh-CN: 每个标签独立连接
+    zh-HK: 每個標籤獨立連線
+  isolate_session_desc:
+    en: Give each terminal tab its own SSH connection instead of sharing one transport. Turn this on for bastion hosts that remember the selected asset on the connection; otherwise a new tab may only list the server picked last time.
+    zh-CN: 每个终端标签各自建立 SSH 连接，不在标签之间共享同一条连接。堡垒机（登录后在服务端菜单选择资产）建议开启，否则新标签可能只列出上次选中的服务器。
+    zh-HK: 每個終端標籤各自建立 SSH 連線，不在標籤之間共用同一條連線。堡壘機（登入後在伺服端選單選擇資產）建議開啟，否則新標籤可能只列出上次選取的伺服器。
   # 初始化
   init_script:
     en: Init Script
@@ -659,6 +788,14 @@ SSH:
     en: SFTP
     zh-CN: SFTP
     zh-HK: SFTP
+  scp:
+    en: SCP
+    zh-CN: SCP
+    zh-HK: SCP
+  scp_desc:
+    en: SCP transfers files over the same SSH connection. Directory browsing relies on the remote ls command, and the server needs a working scp binary.
+    zh-CN: SCP 复用当前 SSH 连接传输文件；目录浏览依赖远端的 ls 命令，服务器需要安装可用的 scp。
+    zh-HK: SCP 重用目前 SSH 連線傳輸檔案；目錄瀏覽依賴遠端的 ls 命令，伺服器需要安裝可用的 scp。
   ftp:
     en: FTP / FTPS
     zh-CN: FTP / FTPS
@@ -719,6 +856,58 @@ SSH:
     en: Forward remote X11 graphical applications to the local X server. macOS requires XQuartz to be installed and running. Applies to new terminal sessions.
     zh-CN: 将远端 X11 图形应用转发到本机 X server。macOS 需要安装并启动 XQuartz。对新开的终端会话生效。
     zh-HK: 將遠端 X11 圖形應用轉發到本機 X server。macOS 需要安裝並啟動 XQuartz。對新開的終端工作階段生效。
+  x11_status_external:
+    en: "X11 forwarding: local %{server}"
+    zh-CN: "X11 转发：本机 %{server}"
+    zh-HK: "X11 轉發：本機 %{server}"
+  x11_status_disabled:
+    en: "X11 forwarding: disabled (%{reason})"
+    zh-CN: "X11 转发：已停用（%{reason}）"
+    zh-HK: "X11 轉發：已停用（%{reason}）"
+  x11_remote_channel_unavailable:
+    en: the SSH server did not open an X11 forwarding channel
+    zh-CN: SSH 服务端未建立 X11 转发通道
+    zh-HK: SSH 伺服器未建立 X11 轉發通道
+  x11_remote_forwarding_disabled_checklist:
+    en: Check remote sshd_config for X11Forwarding yes, install xauth, then reconnect.
+    zh-CN: 请检查远端 sshd_config 的 X11Forwarding yes、安装 xauth，然后重新连接。
+    zh-HK: 請檢查遠端 sshd_config 的 X11Forwarding yes、安裝 xauth，然後重新連線。
+  x11_remote_display_restarted:
+    en: If the remote display service was restarted, close old X11 windows and reconnect.
+    zh-CN: 若远程显示服务已重启，请关闭旧 X11 窗口并重新连接。
+    zh-HK: 若遠端顯示服務已重新啟動，請關閉舊 X11 視窗並重新連線。
+  x11_untrusted_ssh_x_security:
+    en: "Untrusted ssh -X is limited by the X11 SECURITY timeout; use trusted ssh -Y when required."
+    zh-CN: "untrusted ssh -X 会受 X11 SECURITY 超时限制；需要可信转发时请使用 ssh -Y。"
+    zh-HK: "untrusted ssh -X 會受 X11 SECURITY 逾時限制；需要可信轉發時請使用 ssh -Y。"
+  x11_macos_xquartz_guidance:
+    en: "macOS needs XQuartz installed and running with DISPLAY authorization ready; re-test after starting it."
+    zh-CN: "macOS 需要安装并启动 XQuartz，且 DISPLAY 授权就绪；启动后可重新检测。"
+    zh-HK: "macOS 需要安裝並啟動 XQuartz，且 DISPLAY 授權就緒；啟動後可重新偵測。"
+  x11_retest:
+    en: Re-test local X server
+    zh-CN: 重新检测本机 X server
+    zh-HK: 重新偵測本機 X server
+  x11_retesting:
+    en: Detecting the local X server…
+    zh-CN: 正在重新探测本机 X server…
+    zh-HK: 正在重新偵測本機 X server…
+  x11_channel_open_failed:
+    en: "Could not open a temporary SSH channel for the X11 request: %{error}. SSH itself is connected."
+    zh-CN: "无法为 X11 请求打开临时 SSH 通道：%{error}。SSH 本身已连接。"
+    zh-HK: "無法為 X11 請求開啟臨時 SSH 通道：%{error}。SSH 本身已連線。"
+  x11_remote_request_rejected:
+    en: "The SSH server rejected x11-req: %{error}. Check sshd_config for X11Forwarding yes, X11DisplayOffset and xauth; this application uses trusted (-Y) forwarding."
+    zh-CN: "远端拒绝了 x11-req：%{error}。请检查 sshd_config 的 X11Forwarding yes、X11DisplayOffset 与 xauth；本应用使用 trusted (-Y) 转发。"
+    zh-HK: "遠端拒絕了 x11-req：%{error}。請檢查 sshd_config 的 X11Forwarding yes、X11DisplayOffset 與 xauth；本應用使用 trusted (-Y) 轉發。"
+  x11_request_failed:
+    en: "The X11 request was not completed (local send failure, response timeout or early channel close): %{error}. This was not a remote CHANNEL_FAILURE; SSH itself is connected."
+    zh-CN: "X11 请求未完成（本地发送失败、等待响应超时或通道提前关闭）：%{error}。这不是远端 CHANNEL_FAILURE；SSH 本身已连接。"
+    zh-HK: "X11 請求未完成（本機傳送失敗、等待回應逾時或通道提前關閉）：%{error}。這不是遠端 CHANNEL_FAILURE；SSH 本身已連線。"
+  x11_request_unavailable:
+    en: the X11 request did not complete; SSH itself is connected
+    zh-CN: X11 请求未完成；SSH 本身已连接
+    zh-HK: X11 請求未完成；SSH 本身已連線
   forward_agent:
     en: SSH Agent Forwarding
     zh-CN: SSH Agent 转发
@@ -2724,6 +2913,14 @@ Conflict:
     en: "Note: 'Apply to all similar conflicts' is checked, so every similar folder conflict will use overwrite."
     zh-CN: "注意：已勾选「应用到所有同类冲突」，确认后所有同类的文件夹冲突都会按覆盖处理。"
     zh-HK: "注意：已勾選「套用到所有同類衝突」，確認後所有同類的文件夾衝突都會按覆蓋處理。"
+  non_atomic_overwrite_title:
+    en: "This server cannot replace files atomically"
+    zh-CN: "当前服务器无法原子替换文件"
+    zh-HK: "當前伺服器無法原子替換檔案"
+  non_atomic_overwrite_warning:
+    en: "Overwriting goes through a staged upload followed by a server rename, but this protocol does not guarantee the rename replaces the target in one step. If the transfer is interrupted at that moment, the destination may be missing or only partially written. Keep both if you cannot afford to lose the current copy."
+    zh-CN: "覆盖会先上传临时文件再由服务器改名，但当前协议不保证改名会一步完成替换。若此刻传输被中断，目标文件可能缺失或只写入一部分。如果不能承受现有副本丢失，请选择「保留两者」。"
+    zh-HK: "覆蓋會先上傳臨時檔案再由伺服器改名，但當前協議不保證改名會一步完成替換。若此刻傳輸被中斷，目標檔案可能缺失或只寫入一部分。如果不能承受現有副本丟失，請選擇「保留兩者」。"
   overwrite_confirm:
     en: Overwrite Anyway
     zh-CN: 仍然覆盖

@@ -365,6 +365,7 @@ fn repo() -> Arc<ConnectionRepository> {
 
 fn ssh_params() -> SshParams {
     SshParams { otp: None,
+        isolate_session: None,
         remote_file: None,
         sftp_default_directory: None,
         disabled_jump_server: None,
@@ -395,6 +396,7 @@ fn ssh_params() -> SshParams {
         icon: None,
         icon_file_path: None,
         account_expect: Default::default(),
+        proxy_command: None,
     }
 }
 

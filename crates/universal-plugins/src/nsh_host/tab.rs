@@ -1,4 +1,4 @@
-//! 承载一个扩展 nsh app 的 tab。
+//! 页面内容独立呈现；AI 必须由页面通过 `nativeComponent("navop.ai")` 显式接入。
 //!
 //! 装载分两段，和 gpui-shell 那侧同构：先**租**provider（激活后端 runtime，
 //! 拿到 activation lease），租到手再挂页面。顺序不能倒 —— 页面 `mount` 的
@@ -10,6 +10,7 @@
 
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,15 +21,24 @@ use std::{
 use extension_host::CancellationToken;
 use extension_plugin_adapter::ActivationHandle;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div,
 };
-use gpui_component::Theme;
+use gpui_component::{Theme, WindowExt as _, dialog::DialogButtonProps, v_flex};
 use nsh_engine::HostChannel;
 use nsh_platform_gpui::{AppOptions, AppView, Locale};
 use serde_json::{Map, Value, json};
 
-use super::{Trust, abi, bundle, session::NshSession, theme};
+use super::{Trust, abi, bundle, permissions, session::NshSession, theme};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionState {
+    NotRequired,
+    Required,
+    AwaitingDecision,
+    Approved,
+    Denied,
+}
 
 /// 一个扩展的 nsh app 实例（一个 `AppView` + 它的 manifest 元数据 + 初始路由）。
 pub struct NshTab {
@@ -38,6 +48,9 @@ pub struct NshTab {
     /// 签名包验签要信任库；它是主线程独占的（`Rc<RefCell<_>>`），所以
     /// 装载动作只在本结构所在线程上做。
     trust: Trust,
+    permissions: permissions::SharedPermissionStore,
+    permission_request: Option<permissions::PermissionRequest>,
+    permission_state: PermissionState,
     contribution: extension_runtime::RegisteredShellAppContribution,
     /// 页面的扩展身份：host 会话按它建，关闭与排障也要它。
     extension_id: SharedString,
@@ -91,16 +104,28 @@ pub struct NshTab {
     surface_anchor: Option<String>,
     /// 面板自带主题覆盖（终端侧栏面板跟终端配色）。
     surface_theme: Option<nsh_platform_gpui::Theme>,
+    /// 面板放大的宿主回调（`App.maximize()` 用它把面板铺满内容区）。
+    panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
     /// 本页是不是连接型页面（连接启动参数在准备阶段就被消费掉了，
     /// 重装时要靠这个标记区分"能重来"和"要重开连接"）。
     is_connection: bool,
     /// 连接资源准备好了但还没交给会话（建会话要等窗口）。
     prepared_connection: Option<super::connection::PreparedNshConnection>,
-    /// 插件 AI 面板（收起时是页面右下角的浮钮，点开在右侧停靠）。
-    plugin_ai: Option<Entity<super::plugin_ai_panel::PluginAiPanel>>,
 }
 
 impl NshTab {
+    /// 更新面板的覆盖主题并推给页面（终端配色随主题/窗口透明度变化时由宿主调用）。
+    pub fn set_surface_theme(
+        &mut self,
+        theme: Option<nsh_platform_gpui::Theme>,
+        cx: &mut Context<Self>,
+    ) {
+        self.surface_theme = theme;
+        if let Some(view) = &self.view {
+            theme::push_with(self.surface_theme.as_ref(), view, cx);
+        }
+    }
+
     /// 非容器入口（旧签名保留；容器路径走 `open_in`）。
     #[allow(dead_code)]
     pub(crate) fn open(
@@ -108,6 +133,7 @@ impl NshTab {
         route: Option<String>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -116,6 +142,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -136,6 +163,7 @@ impl NshTab {
         context: Value,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -144,6 +172,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -161,6 +190,7 @@ impl NshTab {
         tabs: gpui::WeakEntity<one_core::tab_container::TabContainer>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -169,6 +199,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -188,6 +219,7 @@ impl NshTab {
         tabs: gpui::WeakEntity<one_core::tab_container::TabContainer>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -196,6 +228,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -215,6 +248,7 @@ impl NshTab {
     /// 注意：`surface_panel` 要在 `create` 返回后经 `update` 设置——构造
     /// 体内拿不到半成品实体；而装载发生在第一次 `render`，所以这里设置
     /// 一定早于装载，`host.params.surface/panel` 不会错过。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_panel(
         contribution: extension_runtime::RegisteredShellAppContribution,
         panel_id: &str,
@@ -222,8 +256,10 @@ impl NshTab {
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        panel_maximize: Option<super::native_api::PanelMaximizeHandler>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -232,6 +268,7 @@ impl NshTab {
             None,
             service,
             trust,
+            permissions,
             dispatcher,
             None,
             None,
@@ -244,6 +281,7 @@ impl NshTab {
             tab.surface_panel = Some(panel_id.to_string());
             tab.surface_anchor = Some(panel_anchor.to_string());
             tab.launch_context = launch_context;
+            tab.panel_maximize = panel_maximize;
         });
         tab
     }
@@ -255,6 +293,7 @@ impl NshTab {
         route: Option<String>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         connection: super::connection::NshConnectionLaunch,
         title: SharedString,
@@ -265,6 +304,7 @@ impl NshTab {
             route,
             service,
             trust,
+            permissions,
             dispatcher,
             Some(connection),
             Some(title),
@@ -281,6 +321,7 @@ impl NshTab {
         route: Option<String>,
         service: crate::UniversalPluginService,
         trust: Trust,
+        permissions: permissions::SharedPermissionStore,
         dispatcher: super::dispatch::MainThread,
         connection: Option<super::connection::NshConnectionLaunch>,
         connection_title: Option<SharedString>,
@@ -296,6 +337,18 @@ impl NshTab {
         let route: Option<SharedString> = route.map(Into::into);
         let tokio = one_core::gpui_tokio::Tokio::handle(cx);
         let channel = HostChannel::default();
+        // 安装流程在别的宿主组件里写批准记录：打开面板前重新读一次，安装时的
+        // 同意才能立刻生效（否则本实例会一直用启动时的旧快照，重复询问）。
+        permissions.borrow_mut().reload();
+        let (permission_request, permission_error) = match permissions::request_for(&contribution) {
+            Ok(request) => (request, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let permission_state = match &permission_request {
+            Some(request) if permissions.borrow().is_approved(request) => PermissionState::Approved,
+            Some(_) => PermissionState::Required,
+            None => PermissionState::NotRequired,
+        };
 
         let tab: Entity<Self> = cx.new(|cx| {
             let _theme = cx.observe_global::<Theme>(move |this: &mut Self, cx| {
@@ -309,6 +362,9 @@ impl NshTab {
                 service,
                 tokio,
                 trust,
+                permissions,
+                permission_request,
+                permission_state,
                 contribution,
                 extension_id,
                 route,
@@ -316,7 +372,7 @@ impl NshTab {
                 channel,
                 pump: None,
                 view: None,
-                error: None,
+                error: permission_error,
                 prepared: None,
                 activations: Vec::new(),
                 cancel: CancellationToken::new(),
@@ -333,8 +389,8 @@ impl NshTab {
                 surface_panel: None,
                 surface_anchor: None,
                 surface_theme,
+                panel_maximize: None,
                 prepared_connection: None,
-                plugin_ai: None,
             }
         });
         tab.update(cx, |tab, cx| tab.start_prepare(cx));
@@ -415,10 +471,101 @@ impl NshTab {
         }));
     }
 
+    fn load_if_permitted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.permission_state {
+            PermissionState::NotRequired | PermissionState::Approved => self.load(window, cx),
+            PermissionState::Required => self.open_permission_dialog(window, cx),
+            PermissionState::AwaitingDecision | PermissionState::Denied => {}
+        }
+    }
+
+    /// 每次打开只创建一个对话框；provider 租约留在 tab 中，批准后直接继续装载。
+    fn open_permission_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.permission_request.clone() else {
+            return;
+        };
+        self.permission_state = PermissionState::AwaitingDecision;
+        let tab = cx.entity().downgrade();
+        let store = self.permissions.clone();
+        let title = self.contribution.title.clone();
+        let version = request.extension_version.clone();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let request_for_ok = request.clone();
+            let store_for_ok = store.clone();
+            let tab_for_ok = tab.clone();
+            let tab_for_cancel = tab.clone();
+            let permissions = request
+                .high_risk_permissions
+                .iter()
+                .map(|permission| div().child(format!("• {permission}")).into_any_element())
+                .collect::<Vec<_>>();
+            let mut body = v_flex()
+                .gap_3()
+                .child(format!("扩展 {title}（{version}）请求以下敏感权限："))
+                .children(permissions);
+            if request.clipboard {
+                body = body.child("剪贴板：允许此扩展读取和写入系统剪贴板。");
+            }
+            body = body.child("仅在批准后启动扩展。取消不会保存授权记录。");
+            dialog
+                .title("扩展权限申请")
+                .width(gpui::px(520.0))
+                .child(body)
+                .confirm()
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("允许并打开")
+                        .cancel_text("取消")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, window, cx| {
+                    // 走对话框回调自带的 window：回调执行时窗口已经被 GPUI 从
+                    // 窗口表 take 出来放进更新栈，再 nest 一层
+                    // `WindowHandle::update` 只会拿到 `window not found`。
+                    // 以前就是在这里静默失败：批准写不进 extension-permissions.json，
+                    // 面板停在未装载的空白，而且每次重开都会再问一遍。
+                    let window = &mut *window;
+                    let updated = tab_for_ok.update(cx, |tab, cx| {
+                        if tab.permission_state != PermissionState::AwaitingDecision {
+                            return;
+                        }
+                        let approval = store_for_ok.borrow_mut().approve(&request_for_ok);
+                        match approval {
+                            Ok(()) => {
+                                tab.permission_state = PermissionState::Approved;
+                                tab.load(window, cx);
+                            }
+                            Err(error) => {
+                                let message =
+                                    format!("保存扩展权限批准失败，扩展未启动：{error:#}");
+                                tracing::error!(extension_id = %tab.extension_id, "{message}");
+                                tab.permission_state = PermissionState::Denied;
+                                tab.error = Some(message);
+                                cx.notify();
+                            }
+                        }
+                    });
+                    if updated.is_err() {
+                        tracing::warn!("NSH 扩展权限确认时页签已关闭，未记录授权");
+                    }
+                    true
+                })
+                .on_cancel(move |_, _window, cx| {
+                    let updated = tab_for_cancel.update(cx, |tab, cx| {
+                        if tab.permission_state == PermissionState::AwaitingDecision {
+                            tab.permission_state = PermissionState::Denied;
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        tracing::warn!("NSH 扩展权限取消时页签已关闭");
+                    }
+                    true
+                })
+        });
+    }
+
     /// 第二段：provider 已经起来了，把页面挂上去。
-    ///
-    /// 只在 `render` 里调用 —— 建 `AppView` 要 `&mut Window`，而激活完成是
-    /// 异步回来的，只能等下一帧拿到窗口。
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let program = match bundle::load(&self.contribution, &self.trust) {
             Ok(program) => program,
@@ -430,6 +577,7 @@ impl NshTab {
                     "nsh 页面装载失败: {error:#}"
                 );
                 self.error = Some(format!("{error:#}"));
+                cx.notify();
                 return;
             }
         };
@@ -483,6 +631,7 @@ impl NshTab {
             Arc::clone(&session),
         )
         .with_panel(self.surface_panel.clone(), self.surface_anchor.clone())
+        .with_maximize(self.panel_maximize.clone())
         // 页面自己 `App.open` 时也落在同一个页签容器里（数据库标签页内的
         // 扩展页不该把手伸到主窗口的页签栏）。
         .with_tabs(self.launch_tabs.clone());
@@ -491,6 +640,10 @@ impl NshTab {
             asset_base: program.asset_base,
             host: self.channel.clone(),
             context: nsh_engine::EngineContext::default().with(api),
+            // 页面数据（`nsh/storage` 的 `storage.json`、窗口位置等）跟
+            // Navop 的数据目录走：不传时 nsh 退回系统的 Application
+            // Support 根目录，备份/迁移/卸载都管不到。
+            data_dir: nsh_data_dir(),
             // 原生组件（`<Terminal/>` 这类）按**本页面**的注册表注入：
             // 每视图一份，工厂里钉死扩展身份与清单权限。
             components: super::native::components_for(
@@ -503,34 +656,6 @@ impl NshTab {
         // 事件泵先于 handler 建好：`navop.event.subscribe` 会把订阅交给它。
         let pump = EventPump::new(self.channel.clone(), Arc::clone(&session));
 
-        // 插件 AI（§9）：页面右下角的浮钮 + 右侧停靠面板。面板 surface 不建
-        // （侧栏里再嵌一层侧栏没有意义）；页面也可以自己挂
-        // `nativeComponent("navop.ai")` 取代这套默认位置。
-        if self.surface_panel.is_none() {
-            let connection: Option<one_core::storage::StoredConnection> = self
-                .connection
-                .as_ref()
-                .and_then(|launch| {
-                    let id = launch.connection_id();
-                    let state = cx.try_global::<one_core::storage::GlobalStorageState>()?;
-                    let repo = state.storage.get::<one_core::storage::ConnectionRepository>()?;
-                    use one_core::storage::traits::Repository as _;
-                    repo.list().ok()?.into_iter().find(|c| c.id == Some(id))
-                });
-            let title: Arc<str> = Arc::from(self.title.as_ref());
-            let panel = cx.new(|cx| {
-                super::plugin_ai_panel::PluginAiPanel::new(
-                    &self.service,
-                    Arc::from(self.extension_id.as_ref()),
-                    title,
-                    self.route.as_ref().map(|route| Arc::from(route.as_ref())),
-                    connection,
-                    window,
-                    cx,
-                )
-            });
-            self.plugin_ai = Some(panel);
-        }
         // 先把能力挂到通道上，再让页面跑起来。
         abi::register(
             &self.channel,
@@ -587,6 +712,9 @@ impl NshTab {
                 let _ = cx.update(|_cx| bundle::accept(&loaded, &trust));
             }));
         }
+        // 批准后从对话框回调里走这条路：脱离 render 之后必须显式重画，
+        // 否则面板会一直停在批准前的空白，直到别的通知碰巧触发一帧。
+        cx.notify();
     }
 }
 
@@ -631,7 +759,11 @@ fn params_payload(
     params.insert("context".to_owned(), launch_context.unwrap_or(Value::Null));
     params.insert(
         "surface".to_owned(),
-        json!(if surface_panel.is_some() { "panel" } else { "tab" }),
+        json!(if surface_panel.is_some() {
+            "panel"
+        } else {
+            "tab"
+        }),
     );
     params.insert("panel".to_owned(), json!(surface_panel));
     params.insert("anchor".to_owned(), json!(surface_anchor));
@@ -954,7 +1086,7 @@ impl Render for NshTab {
                 match result {
                     Ok(activations) => {
                         self.activations = activations;
-                        self.load(window, cx);
+                        self.load_if_permitted(window, cx);
                     }
                     Err(error) => {
                         tracing::error!(
@@ -973,7 +1105,7 @@ impl Render for NshTab {
                 // 页面本体占满内容区，AI 侧栏只在展开时让出宽度。收起态以前由
                 // 侧栏自己渲染 size_full，会把页面挤成 0 宽（整个页面空白），
                 // 所以收起时改成 tab 上的右下角浮层按钮。
-                let mut row = gpui_component::h_flex()
+                let row = gpui_component::h_flex()
                     .size_full()
                     .min_w_0()
                     .min_h_0()
@@ -985,10 +1117,7 @@ impl Render for NshTab {
                             .h_full()
                             .child(view.clone()),
                     );
-                // AI：收起时是右下角浮钮（绝对定位，不占布局），点开在右侧停靠。
-                if let Some(panel) = self.plugin_ai.clone() {
-                    row = row.child(panel);
-                }
+                // AI 由页面通过 `nativeComponent("navop.ai")` 显式接入。
                 root = root.child(row);
             }
             (None, Some(error)) => {
@@ -996,6 +1125,12 @@ impl Render for NshTab {
                     .p_4()
                     .text_sm()
                     .child(SharedString::from(format!("nsh 页面装载失败：\n{error}")));
+            }
+            (None, None) if self.permission_state == PermissionState::Denied => {
+                root = root
+                    .p_4()
+                    .text_sm()
+                    .child("未授予扩展权限，页面未启动。重新打开扩展可再次申请。");
             }
             (None, None) => {}
         }
@@ -1007,11 +1142,28 @@ impl Render for NshTab {
 ///
 /// 图标文件走 `local-icon/` 资产命名空间（应用 `AssetSource` 直接读盘，
 /// SVG 以图像方式解码可保留原色）；文件缺失或没声明时用通用扩展图标。
+/// nsh 页面数据的根目录：`<Navop 数据目录>/nsh`。
+///
+/// 每个页面再由 nsh 按自己 `nsh.json` 的 `id` 在下面各占一个目录
+/// （`storage.json` 就写在 `<root>/<app id>/storage.json`）。不传
+/// `data_dir` 时 nsh 会退回系统的 `Application Support` 根目录，页面数据
+/// 就散落在 Navop 的数据目录之外，Navop 的备份、迁移和卸载都管不到。
+fn nsh_data_dir() -> Option<PathBuf> {
+    one_core::app_dirs::data_dir().map(|data_dir| nsh_data_dir_in(&data_dir))
+}
+
+/// 纯路径拼法：`data_dir` 下专给 nsh 页面的子目录。
+fn nsh_data_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("nsh")
+}
+
 fn extension_icon(icon_path: Option<&std::path::Path>) -> gpui_component::Icon {
     use gpui_component::Icon;
     match icon_path {
         Some(path) if path.is_file() => Icon::default()
-            .path(one_core::storage::connection_icon::local_icon_asset_path(path))
+            .path(one_core::storage::connection_icon::local_icon_asset_path(
+                path,
+            ))
             .color(),
         _ => Icon::new(one_assets::IconName::ExtensionsLine),
     }
@@ -1133,6 +1285,14 @@ impl NshTab {
         self.prepared_connection = None;
         self.prepared = None;
         self.error = None;
+        self.permissions.borrow_mut().reload();
+        self.permission_state = match &self.permission_request {
+            Some(request) if self.permissions.borrow().is_approved(request) => {
+                PermissionState::Approved
+            }
+            Some(_) => PermissionState::Required,
+            None => PermissionState::NotRequired,
+        };
         self.cancel = CancellationToken::new();
         // 旧 lease 随旧进程一起失效，归还只是让记账对上（失败也无所谓）。
         let stale = std::mem::take(&mut self.activations);
@@ -1207,7 +1367,7 @@ impl NshTab {
 
 #[cfg(test)]
 mod tests {
-    use super::extension_icon;
+    use super::{extension_icon, nsh_data_dir_in};
 
     /// 标签页图标：声明的文件存在就用它，缺失/没声明时退回通用扩展图标，
     /// 不 panic、也不返回 None（宁可有占位图标，也别在标签栏留空槽）。
@@ -1220,5 +1380,38 @@ mod tests {
         let _ = extension_icon(Some(&file));
         let _ = extension_icon(Some(std::path::Path::new("/definitely/not/here.svg")));
         let _ = extension_icon(None);
+    }
+
+    /// 页面的数据根是 `<Navop 数据目录>/nsh`：扩展页面存的东西（面板记录、
+    /// 窗口位置）要跟着 Navop 的数据目录走，不能落在系统 Application
+    /// Support 根目录下。
+    #[test]
+    fn nsh_pages_keep_their_data_under_navops_data_dir() {
+        assert_eq!(
+            nsh_data_dir_in(std::path::Path::new("/data/navop")),
+            std::path::Path::new("/data/navop/nsh")
+        );
+    }
+
+    /// AI 是页面显式选择的组件，不能随任何扩展 tab 自动创建。
+    #[test]
+    fn tabs_do_not_create_an_ai_panel_by_default() {
+        let source = include_str!("tab.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(!production.contains("PluginAiPanel::new("));
+        assert!(!production.contains("plugin-ai-fab"));
+        let native_component = include_str!("native_ai.rs");
+        assert!(native_component.contains("PluginAiPanel::new_embedded("));
+    }
+
+    /// nsh 会静默退回系统目录，而这个测试是唯一会红的地方。
+    #[test]
+    fn app_options_pass_the_data_dir_to_the_page() {
+        let source = include_str!("tab.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            production.contains("data_dir: nsh_data_dir(),"),
+            "AppOptions 没有把 data_dir 传给 nsh 页面"
+        );
     }
 }

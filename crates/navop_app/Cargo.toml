@@ -1,6 +1,6 @@
 [package]
 name = "navop_app"
-version = "0.23.3"
+version = "0.28.1-beta.1"
 publish.workspace = true
 edition.workspace = true
 
@@ -15,6 +15,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+semver = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -125,6 +126,8 @@ tempfile = "3"
 # 需要时显式开启：`cargo build -p navop_app --features embedded-webview`
 # （Linux 另需 `webkit2gtk-4.1` 开发包，见 `script/install-linux.sh`）。
 default = ["wasm-components", "windows-native-rdp", "nsh-host", "database", "shell"]
+# 内嵌官方固定 X11 组件（离线可用）。默认关闭：组件分发策略未定期间发布构建
+# 不再内嵌；需要时 `cargo build -p navop --features navop/x11-bundled`。
 # 领域门控：独立产品只打开自己需要的领域，公共壳保持与领域无关。
 database = [
     "extension-runtime/database",
@@ -160,11 +163,13 @@ github-marketplace = ["extension-runtime/github-marketplace"]
 # `cargo build --release -p navop_app --target x86_64-apple-darwin --features macos-touchbar-window-hide`
 macos-touchbar-window-hide = ["one-core/macos-touchbar-window-hide"]
 screenshot-safe = []
+# 完整 NavopApp 视觉测试会恢复业务密钥；仅允许在专门的隔离运行环境显式打开。
+full-shell-layout-tests = []
 # M2 spike：挂一个 nsh AppView tab（nsh 扩展宿主方向验证），默认不开。
 # 能力面按需开：`nsh-host` 只是宿主本身（tab / 面板 / AI 组件）；
 # 数据库与终端两个平面各自一个 feature，避免 navop-shell 被带进 db_view、
 # navop-data 被带进 terminal_view（`tests/product_dependency_isolation.rs` 会称重）。
-nsh-host = ["universal-plugins/nsh-host"]
+nsh-host = ["universal-plugins/nsh-host", "json_view/nsh-native"]
 nsh-db = ["nsh-host", "universal-plugins/nsh-db"]
 nsh-terminal = ["nsh-host", "universal-plugins/nsh-terminal"]
 wasm-components = ["extension-runtime/wasm-components"]

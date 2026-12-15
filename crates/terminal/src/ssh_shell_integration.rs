@@ -4,12 +4,13 @@ pub const SHELL_INTEGRATION_FAILED_MARKER: &[u8] = b"\x1b]1337;ShellIntegrationF
 const SHELL_INTEGRATION_BOOTSTRAP_MARKER: &[u8] = b"\x1b]1337;ShellIntegrationBootstrap=1\x07";
 pub(crate) const SHELL_INTEGRATION_BOOTSTRAP_COMMAND: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; [[ -n \"${ZSH_VERSION:-}\" ]] && eval 'zshaddhistory_functions+=(__onetcli_suppress_runtime_history); __onetcli_suppress_runtime_history() { [[ \"${1:-}\" == *__ONETCLI_RUNTIME_SETUP_1* ]] && return 1; return 0 }'; printf '\\033]1337;ShellIntegrationBootstrap=1\\007'\r";
 
-/// 注入命令回显的开头（[`runtime_shell_integration_command`] 以空格开头）。
+/// 完整注入命令回显的开头（[`runtime_shell_integration_command`] 以空格开头）。
 ///
-/// 握手静默期里，PTY 会先把我们注入的那整行命令回显出来，然后才执行它。回显
-/// 前面的内容才是真正的首屏输出（pam_motd 打印的登录 banner / 欢迎信息），
-/// 它只是在静默期里被连带吞掉了；握手完成时可以按这个前缀切出来还回去。
-const INJECTION_ECHO_PREFIX: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1";
+/// 完整注入阶段，PTY 会先把我们注入的那整行命令回显出来，然后才执行它。回显
+/// 前面可能还有握手期间尚未转发的真实首屏输出，完成时可以按这个前缀切出来还回去。
+const RUNTIME_SETUP_ECHO_PREFIX: &[u8] = b" _ONETCLI_RUNTIME_SETUP=1";
+/// 注入命令里的私有哨兵；只用于逐行剔掉命令回显，不依赖提示符或前导空格。
+const RUNTIME_SETUP_COMMAND_SENTINEL: &[u8] = b"__ONETCLI_RUNTIME_SETUP_1";
 
 /// 最后一个完整行的结束位置；末尾没有换行的半行（注入前的旧提示符）会被丢掉。
 fn last_complete_line_end(bytes: &[u8]) -> usize {
@@ -18,6 +19,40 @@ fn last_complete_line_end(bytes: &[u8]) -> usize {
         .rposition(|byte| *byte == b'\n')
         .map(|index| index + 1)
         .unwrap_or(0)
+}
+
+/// 从完整注入命令的静默缓冲中切出回显之前的真实首屏输出。
+/// 回显前的半行旧提示符会被丢掉；缓冲已截断时不做不完整还原。
+fn restore_pre_echo_output(suppressed: &[u8], marker_start: usize, overflowed: bool) -> Vec<u8> {
+    if overflowed {
+        return Vec::new();
+    }
+    find_subslice(&suppressed[..marker_start], RUNTIME_SETUP_ECHO_PREFIX)
+        .map(|echo_start| {
+            let keep = last_complete_line_end(&suppressed[..echo_start]);
+            suppressed[..keep].to_vec()
+        })
+        .unwrap_or_default()
+}
+
+/// Bootstrap 阶段恢复首屏输出，只剔除命令回显所在行。
+///
+/// PTY 可能在 shell 启动脚本打印 MOTD 之前就回显 Bootstrap 命令，也可能因远端
+/// `stty -echo` 完全不回显。首屏内容因此既可能出现在回显前，也可能出现在回显后；
+/// 不能只按回显位置截断，否则 Ubuntu 的 MOTD 仍会被吞掉（issue #673）。
+fn restore_bootstrap_output(suppressed: &[u8], marker_start: usize, overflowed: bool) -> Vec<u8> {
+    if overflowed {
+        return Vec::new();
+    }
+    let complete_end = last_complete_line_end(&suppressed[..marker_start]);
+    let complete_output = &suppressed[..complete_end];
+    let mut restored = Vec::with_capacity(complete_output.len());
+    for line in complete_output.split_inclusive(|byte| *byte == b'\n') {
+        if find_subslice(line, RUNTIME_SETUP_COMMAND_SENTINEL).is_none() {
+            restored.extend_from_slice(line);
+        }
+    }
+    restored
 }
 
 fn ansi_c_quote(input: &str) -> String {
@@ -56,8 +91,11 @@ fn minified_shell_integration_body(body: &str) -> String {
 
 fn runtime_shell_integration_body() -> String {
     let script = crate::shell_integration::embedded_shell_integration_script();
-    let body =
-        minified_shell_integration_body(&script.lines().skip(3).collect::<Vec<_>>().join("\n"));
+    let body = script
+        .split_once("# __ONETCLI_BODY_START__")
+        .map(|(_, body)| body)
+        .expect("shell integration script must contain the body marker");
+    let body = minified_shell_integration_body(body);
     // zsh 的 history 关联数组只读，事后无法删除条目；靠 bootstrap 行注册的
     // zshaddhistory 钩子（见 SHELL_INTEGRATION_BOOTSTRAP_COMMAND）在入史前拦下
     // 注入行。bash 则在注入尾部按「倒序」history -d 清掉 bootstrap 行与注入行：
@@ -113,7 +151,10 @@ pub enum ShellIntegrationReady {
 #[derive(Debug, PartialEq, Eq)]
 pub enum FilteredShellOutput {
     Suppressed,
-    BootstrapReady,
+    /// 已确认 shell 可执行命令；`data` 是 bootstrap 静默期恢复的首屏输出。
+    BootstrapReady {
+        data: Vec<u8>,
+    },
     Forward {
         data: Vec<u8>,
         ready: ShellIntegrationReady,
@@ -125,6 +166,8 @@ enum RuntimeShellIntegrationPhase {
     WaitingForFirstOutput,
     Bootstrapping {
         suppressed: Vec<u8>,
+        /// 静默缓冲超过上限被截断时，首屏已被切掉一段，不再尝试还原。
+        overflowed: bool,
     },
     BootstrapReady,
     Injecting {
@@ -199,6 +242,7 @@ impl RuntimeShellIntegration {
         ) {
             self.phase = RuntimeShellIntegrationPhase::Bootstrapping {
                 suppressed: Vec::new(),
+                overflowed: false,
             };
         }
     }
@@ -216,6 +260,14 @@ impl RuntimeShellIntegration {
         matches!(self.phase, RuntimeShellIntegrationPhase::Injecting { .. })
     }
 
+    /// 是否还在等首段输出来触发引导；这个阶段用户输入会被暂存。
+    pub fn awaits_bootstrap(&self) -> bool {
+        matches!(
+            self.phase,
+            RuntimeShellIntegrationPhase::WaitingForFirstOutput
+        )
+    }
+
     /// 是否已确认进入集成态（含远端已有 rc 注入的老 session 场景）。
     pub fn is_integrated(&self) -> bool {
         matches!(self.phase, RuntimeShellIntegrationPhase::Integrated)
@@ -223,17 +275,24 @@ impl RuntimeShellIntegration {
 
     pub fn filter_output(&mut self, data: Vec<u8>) -> FilteredShellOutput {
         match &mut self.phase {
-            RuntimeShellIntegrationPhase::Bootstrapping { suppressed } => {
+            RuntimeShellIntegrationPhase::Bootstrapping {
+                suppressed,
+                overflowed,
+            } => {
                 suppressed.extend_from_slice(&data);
                 if suppressed.len() > MAX_SUPPRESSED_OUTPUT_BYTES {
                     let retain_from = suppressed.len() - MAX_SUPPRESSED_OUTPUT_BYTES;
                     suppressed.drain(..retain_from);
+                    *overflowed = true;
                 }
-                if find_subslice(suppressed, SHELL_INTEGRATION_BOOTSTRAP_MARKER).is_some() {
-                    self.phase = RuntimeShellIntegrationPhase::BootstrapReady;
-                    return FilteredShellOutput::BootstrapReady;
-                }
-                FilteredShellOutput::Suppressed
+                let Some(marker_start) =
+                    find_subslice(suppressed, SHELL_INTEGRATION_BOOTSTRAP_MARKER)
+                else {
+                    return FilteredShellOutput::Suppressed;
+                };
+                let data = restore_bootstrap_output(suppressed, marker_start, *overflowed);
+                self.phase = RuntimeShellIntegrationPhase::BootstrapReady;
+                FilteredShellOutput::BootstrapReady { data }
             }
             RuntimeShellIntegrationPhase::Injecting {
                 suppressed,
@@ -269,16 +328,7 @@ impl RuntimeShellIntegration {
                 // 注入回显之前的内容是真实首屏（登录 banner 等），只是被静默期连带
                 // 吞掉了：这里原样还回去，同时丢掉回显本身、以及注入前那半截旧
                 // 提示符行，避免多出一行残留 prompt。
-                let restored = if *overflowed {
-                    Vec::new()
-                } else {
-                    find_subslice(&suppressed[..marker_start], INJECTION_ECHO_PREFIX)
-                        .map(|echo_start| {
-                            let keep = last_complete_line_end(&suppressed[..echo_start]);
-                            suppressed[..keep].to_vec()
-                        })
-                        .unwrap_or_default()
-                };
+                let restored = restore_pre_echo_output(suppressed, marker_start, *overflowed);
                 let suffix_start = marker_start + marker_len;
                 let suffix = suppressed.split_off(suffix_start);
                 suppressed.clear();
@@ -361,14 +411,14 @@ impl RuntimeShellIntegration {
     /// 注入静默期内的原始输出，仅供真机诊断测试定位缺失 marker 的原因。
     pub fn suppressed_output(&self) -> &[u8] {
         match &self.phase {
-            RuntimeShellIntegrationPhase::Bootstrapping { suppressed } => suppressed,
+            RuntimeShellIntegrationPhase::Bootstrapping { suppressed, .. } => suppressed,
             RuntimeShellIntegrationPhase::Injecting { suppressed, .. } => suppressed,
             _ => &[],
         }
     }
 
     pub fn saw_injection_echo(&self) -> bool {
-        find_subslice(self.suppressed_output(), INJECTION_ECHO_PREFIX).is_some()
+        find_subslice(self.suppressed_output(), RUNTIME_SETUP_ECHO_PREFIX).is_some()
     }
 
     /// 看门狗兜底：把仍会暂存用户输入的握手态强制推进到裸终端。
@@ -430,7 +480,9 @@ mod tests {
         let bootstrap = String::from_utf8(SHELL_INTEGRATION_BOOTSTRAP_COMMAND.to_vec())
             .expect("bootstrap command must be UTF-8 shell text");
         assert!(bootstrap.contains("ZSH_VERSION"));
-        assert!(bootstrap.contains("zshaddhistory_functions+=(__onetcli_suppress_runtime_history)"));
+        assert!(
+            bootstrap.contains("zshaddhistory_functions+=(__onetcli_suppress_runtime_history)")
+        );
         assert!(bootstrap.contains("ShellIntegrationBootstrap=1"));
     }
 
@@ -444,10 +496,8 @@ mod tests {
             return; // 非 macOS/Linux 环境跳过
         }
         let integration = RuntimeShellIntegration::new(true);
-        let script_path = std::env::temp_dir().join(format!(
-            "onetcli-injection-e2e-{}.sh",
-            std::process::id()
-        ));
+        let script_path =
+            std::env::temp_dir().join(format!("onetcli-injection-e2e-{}.sh", std::process::id()));
         // 两行握手序列写成脚本喂给交互 bash（\r 结尾还原 PTY 输入形态）
         let mut feed = String::new();
         feed.push_str("echo USER_MARKER_BEFORE\n");
@@ -469,7 +519,10 @@ mod tests {
             .arg("--noprofile")
             .arg("--norc")
             .arg("-i")
-            .env("HISTFILE", format!("/tmp/onetcli-hist-e2e-{}", std::process::id()))
+            .env(
+                "HISTFILE",
+                format!("/tmp/onetcli-hist-e2e-{}", std::process::id()),
+            )
             .stdin(std::fs::File::open(&script_path).expect("open feed"))
             .output()
             .expect("run interactive bash");
@@ -487,10 +540,7 @@ mod tests {
                 if !number.chars().all(|c| c.is_ascii_digit()) || number.is_empty() {
                     continue;
                 }
-                assert!(
-                    !rest.contains("ONETCLI"),
-                    "history 残留注入条目: {rest}"
-                );
+                assert!(!rest.contains("ONETCLI"), "history 残留注入条目: {rest}");
             }
         }
         // 用户命令保留，握手确实发生过
@@ -560,7 +610,8 @@ mod tests {
             .output()
             .expect("run interactive zsh");
         let _ = std::fs::remove_file(&script_path);
-        let text = strip_osc_sequences(&String::from_utf8_lossy(&output.stdout)).replace('\r', "\n");
+        let text =
+            strip_osc_sequences(&String::from_utf8_lossy(&output.stdout)).replace('\r', "\n");
 
         // fc -l 列表行形如 "  12  command"：注入大行不允许出现
         for line in text.lines() {
@@ -580,8 +631,7 @@ mod tests {
         }
         // 用户命令保留，握手确实发生过（ZPRE 行 + bootstrap 行都在列表里）
         assert!(
-            text.lines()
-                .any(|l| l.contains("USER_MARKER_BEFORE")),
+            text.lines().any(|l| l.contains("USER_MARKER_BEFORE")),
             "用户命令被误删: {text}"
         );
     }
@@ -609,7 +659,8 @@ mod tests {
         assert!(command.contains("ShellIntegrationReady=1"));
         assert!(command.contains("ShellIntegrationFailed=1"));
         assert!(command.contains("if eval"));
-        assert!(command.contains("_ONETCLI_SHELL_INTEGRATED=1"));
+        assert!(!command.contains("_ONETCLI_SHELL_INTEGRATED=1"));
+        assert!(!command.contains("__ONETCLI_BODY_START__"));
         assert!(!command.contains(".config/onetcli"));
         assert!(!command.contains(".bashrc"));
         assert!(!command.contains(".zshrc"));
@@ -683,7 +734,7 @@ mod tests {
             integration.filter_output(SHELL_INTEGRATION_BOOTSTRAP_MARKER[..split].to_vec())
         );
         assert_eq!(
-            FilteredShellOutput::BootstrapReady,
+            FilteredShellOutput::BootstrapReady { data: Vec::new() },
             integration.filter_output(SHELL_INTEGRATION_BOOTSTRAP_MARKER[split..].to_vec())
         );
         assert_eq!("bootstrap-ready", integration.phase_name());
@@ -692,6 +743,97 @@ mod tests {
         integration.begin_injection();
         assert_eq!("injecting", integration.phase_name());
         assert!(!integration.should_inject(b"prompt", true, false));
+    }
+
+    #[test]
+    fn bootstrap_marker_restores_login_banner_swallowed_while_waiting_for_shell() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        let motd = b"Welcome to Ubuntu 24.04.5 LTS\r\n\
+                     12 updates can be applied immediately.\r\n\
+                     Last login: Sun Nov  9 09:50:00 2026 from 10.0.0.2\r\n";
+        assert_eq!(
+            FilteredShellOutput::Suppressed,
+            integration.filter_output(motd.to_vec())
+        );
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady {
+                data: motd.to_vec()
+            },
+            integration.filter_output(
+                b"user@host:~$  _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; printf \
+                  '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
+                  \x1b]1337;ShellIntegrationBootstrap=1\x07"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn bootstrap_restore_keeps_motd_that_arrives_after_command_echo() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        let motd = b"Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 7.0.0-44-generic x86_64)\r\n\
+                     \r\n\
+                     26 updates can be applied immediately.\r\n\
+                     Last login: Thu Dec  3 09:01:15 2026 from 127.0.0.1\r\n";
+        // The PTY can echo the bootstrap command immediately, before shell startup
+        // scripts finish printing MOTD. Only the echoed command itself must be
+        // suppressed; legitimate first-screen output after it must survive.
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady {
+                data: motd.to_vec()
+            },
+            integration.filter_output(
+                b"user@host:~$  _ONETCLI_RUNTIME_SETUP=1; : __ONETCLI_RUNTIME_SETUP_1; printf \
+                  '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
+                  Welcome to Ubuntu 24.04.5 LTS (GNU/Linux 7.0.0-44-generic x86_64)\r\n\
+                  \r\n\
+                  26 updates can be applied immediately.\r\n\
+                  Last login: Thu Dec  3 09:01:15 2026 from 127.0.0.1\r\n\
+                  user@host:~$ \x1b]1337;ShellIntegrationBootstrap=1\x07"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn bootstrap_restore_keeps_motd_when_shell_does_not_echo_command() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady {
+                data: b"Welcome to Ubuntu 24.04.5 LTS\r\nLast login: Thu Dec  3 09:01:15 2026\r\n"
+                    .to_vec()
+            },
+            integration.filter_output(
+                b"Welcome to Ubuntu 24.04.5 LTS\r\n\
+                  Last login: Thu Dec  3 09:01:15 2026\r\n\
+                  user@host:~$ \x1b]1337;ShellIntegrationBootstrap=1\x07"
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn overflowed_bootstrap_window_skips_banner_restore() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        integration.begin_bootstrap();
+
+        let mut output = vec![b'x'; MAX_SUPPRESSED_OUTPUT_BYTES + 4096];
+        output.extend_from_slice(
+            b"\nuser@host:~$  _ONETCLI_RUNTIME_SETUP=1; printf \
+              '\\033]1337;ShellIntegrationBootstrap=1\\007'\r\n\
+              \x1b]1337;ShellIntegrationBootstrap=1\x07",
+        );
+
+        assert_eq!(
+            FilteredShellOutput::BootstrapReady { data: Vec::new() },
+            integration.filter_output(output)
+        );
     }
 
     /// 握手静默期里被吞掉的登录 banner（pam_motd 在注入前打印的那几行）必须还回去，
@@ -894,6 +1036,15 @@ mod tests {
         assert!(!integration.should_inject(b"login:", false, false));
         assert!(!integration.should_inject(b"welcome", true, true));
         assert!(integration.should_inject(b"prompt", true, false));
+    }
+
+    #[test]
+    fn awaits_bootstrap_only_while_no_output_has_been_consumed() {
+        let mut integration = RuntimeShellIntegration::new(true);
+        assert!(integration.awaits_bootstrap());
+        integration.begin_bootstrap();
+        assert!(!integration.awaits_bootstrap());
+        assert!(!RuntimeShellIntegration::new(false).awaits_bootstrap());
     }
 
     #[test]

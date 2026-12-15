@@ -33,6 +33,7 @@ mod session;
 mod tab;
 mod theme;
 
+pub(crate) use extension_runtime::nsh_permissions as permissions;
 pub use dev::{DevOps, set_dev_ops};
 pub use native::{NativeFactory, NativeViewContext, register_native_component};
 pub use panel::NshPanel;
@@ -40,6 +41,8 @@ pub use tab::NshTab;
 #[cfg(feature = "nsh-db")]
 pub use abi_db::{set_db_state, set_tree_refresh_hook};
 pub use native_api::install as install_native_api;
+/// 面板放大的宿主回调（页面 `App.maximize()` 触发）。
+pub use native_api::PanelMaximizeHandler;
 /// 由终端色板派生一份 nsh 主题（终端侧栏的扩展面板用）。
 #[cfg(feature = "nsh-terminal")]
 pub fn nsh_terminal_theme(
@@ -88,6 +91,7 @@ pub(crate) type Trust = Rc<RefCell<nsh_platform_gpui::package::TrustStore>>;
 pub struct NshHost {
     service: UniversalPluginService,
     trust: Trust,
+    permissions: permissions::SharedPermissionStore,
     tabs: Tabs,
     /// 正在退役的扩展 id 集合。
     retiring: Retiring,
@@ -110,6 +114,7 @@ impl NshHost {
         Self {
             service,
             trust: bundle::trust_store(),
+            permissions: permissions::PermissionStore::open(),
             tabs: Rc::new(RefCell::new(HashMap::new())),
             retiring: Rc::new(RefCell::new(std::collections::HashSet::new())),
             tracked: Rc::new(RefCell::new(HashMap::new())),
@@ -260,8 +265,10 @@ impl NshHost {
             launch_context,
             tabs,
             None,
+            None,
             self.service.clone(),
             self.trust.clone(),
+            self.permissions.clone(),
             self.dispatcher(),
             cx,
         );
@@ -270,6 +277,9 @@ impl NshHost {
     }
 
     /// 打开扩展面板，并指定面板自带主题（终端侧栏面板跟终端配色）。
+    ///
+    /// `maximize` 是面板放大的宿主回调：页面调 `App.maximize()`（`navop.app`
+    /// 能力面）时触发，让面板原地铺满内容区，不重开页面、不新开页签。
     #[allow(clippy::too_many_arguments)]
     pub fn open_panel_with_theme(
         &self,
@@ -278,6 +288,7 @@ impl NshHost {
         launch_context: Option<serde_json::Value>,
         tabs: Option<gpui::WeakEntity<one_core::tab_container::TabContainer>>,
         surface_theme: Option<nsh_platform_gpui::Theme>,
+        maximize: Option<PanelMaximizeHandler>,
         cx: &mut App,
     ) -> Option<Entity<panel::NshPanel>> {
         if self.retiring.borrow().contains(extension_id) {
@@ -293,8 +304,10 @@ impl NshHost {
             launch_context,
             tabs,
             surface_theme,
+            maximize,
             self.service.clone(),
             self.trust.clone(),
+            self.permissions.clone(),
             self.dispatcher(),
             cx,
         );
@@ -352,6 +365,7 @@ impl NshHost {
                             route.clone(),
                             host.service.clone(),
                             host.trust().clone(),
+                            host.permissions.clone(),
                             host.dispatcher(),
                             launch,
                             title,
@@ -424,6 +438,35 @@ fn open_view(
     open_view_in(host, contribution, route, launch_context, tabs, window, cx);
 }
 
+/// 工具箱「在新标签页打开」：不复用同一扩展已有的页面。
+fn open_view_new_tab(
+    host: NshHost,
+    contribution: extension_runtime::RegisteredShellAppContribution,
+    route: Option<&str>,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
+    use one_core::tab_container::GlobalTabContainer;
+
+    let Some(tabs) = cx.try_global::<GlobalTabContainer>() else {
+        tracing::warn!(
+            extension_id = %contribution.extension_id,
+            "no GlobalTabContainer yet; nsh app not opened"
+        );
+        return;
+    };
+    open_view_in_impl(
+        host,
+        contribution,
+        route,
+        None,
+        tabs.primary_pane(),
+        true,
+        window,
+        cx,
+    );
+}
+
 /// 打开扩展页面到指定 tab 容器（如数据库标签页自己的页签栏）。
 fn open_view_in(
     host: NshHost,
@@ -434,50 +477,109 @@ fn open_view_in(
     window: &mut gpui::Window,
     cx: &mut App,
 ) {
-    use one_core::tab_container::TabItem;
+    open_view_in_impl(
+        host,
+        contribution,
+        route,
+        launch_context,
+        tabs,
+        false,
+        window,
+        cx,
+    );
+}
 
+#[allow(clippy::too_many_arguments)]
+fn open_view_in_impl(
+    host: NshHost,
+    contribution: extension_runtime::RegisteredShellAppContribution,
+    route: Option<&str>,
+    launch_context: Option<serde_json::Value>,
+    tabs: gpui::Entity<one_core::tab_container::TabContainer>,
+    force_new_tab: bool,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
     let tab_id = match route {
         Some(route) => format!("nsh:app:{}#{route}", contribution.extension_id),
         None => format!("nsh:app:{}", contribution.extension_id),
     };
-    let extension_id = contribution.extension_id.clone();
     let route = route.map(str::to_string);
     // 页面继承自己所在的页签容器：从这里 `App.open` 打开的页面也留在同一个
     // 数据库标签页里，而不是跳到主窗口的页签栏。
     let launch_tabs = tabs.downgrade();
     tabs.update(cx, |tabs, cx| {
-        let host_for_tab = host.clone();
-        tabs.activate_or_add_tab_lazy(
-            tab_id.clone(),
-            move |_window, cx| {
-                let tab = match launch_context {
-                    Some(context) => NshTab::open_with_context_in(
+        if force_new_tab {
+            let tab_id = one_core::tab_actions::duplicate_tab_id(&tab_id, |candidate| {
+                tabs.tabs().iter().any(|tab| tab.id() == candidate)
+            });
+            let tab = create_nsh_tab(
+                host.clone(),
+                contribution,
+                route,
+                launch_context,
+                launch_tabs,
+                tab_id,
+                cx,
+            );
+            tabs.add_and_activate_tab_with_focus(tab, window, cx);
+        } else {
+            let host_for_tab = host.clone();
+            tabs.activate_or_add_tab_lazy(
+                tab_id.clone(),
+                move |_window, cx| {
+                    create_nsh_tab(
+                        host_for_tab,
                         contribution,
                         route,
-                        context,
+                        launch_context,
                         launch_tabs,
-                        host_for_tab.service.clone(),
-                        host_for_tab.trust().clone(),
-                        host_for_tab.dispatcher(),
+                        tab_id,
                         cx,
-                    ),
-                    None => NshTab::open_in(
-                        contribution,
-                        route,
-                        launch_tabs,
-                        host_for_tab.service.clone(),
-                        host_for_tab.trust().clone(),
-                        host_for_tab.dispatcher(),
-                        cx,
-                    ),
-                };
-                host_for_tab.track(&extension_id, tab.downgrade());
-                TabItem::new(tab_id, format!("nsh:{extension_id}"), tab)
-            },
-            window,
-            cx,
-        )
+                    )
+                },
+                window,
+                cx,
+            );
+        }
     });
+}
+
+fn create_nsh_tab(
+    host: NshHost,
+    contribution: extension_runtime::RegisteredShellAppContribution,
+    route: Option<String>,
+    launch_context: Option<serde_json::Value>,
+    launch_tabs: gpui::WeakEntity<one_core::tab_container::TabContainer>,
+    tab_id: String,
+    cx: &mut App,
+) -> one_core::tab_container::TabItem {
+    let extension_id = contribution.extension_id.clone();
+    let tab = match launch_context {
+        Some(context) => NshTab::open_with_context_in(
+            contribution,
+            route,
+            context,
+            launch_tabs,
+            host.service.clone(),
+            host.trust().clone(),
+            host.permissions.clone(),
+            host.dispatcher(),
+            cx,
+        ),
+        None => NshTab::open_in(
+            contribution,
+            route,
+            launch_tabs,
+            host.service.clone(),
+            host.trust().clone(),
+            host.permissions.clone(),
+            host.dispatcher(),
+            cx,
+        ),
+    };
+    host.track(&extension_id, tab.downgrade());
+    one_core::tab_container::TabItem::new(tab_id, format!("nsh:{extension_id}"), tab)
 }
 
 /// M3 验收台子：扩展目录里登记的 shell view 能被装载成 nsh 页面并挂进 tab。
@@ -585,6 +687,7 @@ mod tests {
                 Some("self-check".to_string()),
                 service.clone(),
                 trust,
+                Rc::new(RefCell::new(permissions::PermissionStore::in_memory())),
                 dispatch::MainThread::new(cx),
                 cx,
             );
@@ -694,6 +797,7 @@ mod tests {
                 Some("probe".to_string()),
                 service.clone(),
                 trust,
+                Rc::new(RefCell::new(permissions::PermissionStore::in_memory())),
                 dispatch::MainThread::new(cx),
                 cx,
             );
@@ -753,7 +857,9 @@ mod tests {
                 )
                 .expect("通道应能推送 navop.event");
         });
-        wait_for(&mut context, &["event"]);
+        // 探针页收到推送后还要再报一条 host-subscribe，只等 "event" 会在
+        // 慢机器（CI 的 Linux runner）上抢跑，所以一起等。
+        wait_for(&mut context, &["event", "host-subscribe"]);
 
         let probes_arc = probes.clone();
         let probes = probes.lock().unwrap();
